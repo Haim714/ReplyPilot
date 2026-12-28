@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>信笺助手</string>
+	<key>CFBundleExecutable</key>
+	<string>信笺助手</string>
+	<key>CFBundleIdentifier</key>
+	<string>app.replypilot.desktop</string>
+	<key>CFBundleName</key>
+	<string>信笺助手</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>4.0</string>
+	<key>CFBundleVersion</key>
+	<string>4054</string>
+	<key>XJInboxRevision</key>
+	<string>native-dm-modes-4</string>
+	<key>XJRuleVersion</key>
+	<string>dingtalk-ax-v4</string>
+</dict>
+</plist>

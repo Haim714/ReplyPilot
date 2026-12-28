@@ -1,0 +1,383 @@
+"""Per-group controlled auto-reply rules & grants.
+Groups NEVER inherit DM category permissions; each group requires explicit opt-in.
+High-risk messages (finance/legal/promise/complaint/confidential/R3/R4) ALWAYS route to manual review.
+"""
+import json
+import re
+import time
+import uuid
+
+import listener_service as svc
+import personal_rules as dm
+import real_send_executor as RSE
+import reply_policy as rp
+
+GROUP_MODES = {
+    'off': '关闭（不处理）',
+    'listen': '仅记录不回复',
+    'draft': '人工审核（弹窗确认）',
+    'at_auto': '自动回复（仅 @我 时）',
+    'all_auto': '自动回复（群内低风险）',
+}
+
+MENTION_ALL_RE = re.compile(r'@\s*(?:所有人|全体成员|all|everyone)\b', re.I)
+AT_TOKEN_RE = re.compile(r'@([^\s@,，。！？!?:：;；、\n]{1,32})')
+
+
+def install(db):
+    db.execute('''CREATE TABLE IF NOT EXISTS group_auto_rules(
+        room INTEGER PRIMARY KEY,
+        revision TEXT UNIQUE NOT NULL,
+        mode TEXT NOT NULL,
+        style TEXT NOT NULL DEFAULT 'natural',
+        gap INTEGER NOT NULL DEFAULT 8,
+        changed REAL NOT NULL,
+        floor INTEGER NOT NULL,
+        grant_id TEXT UNIQUE
+    )''')
+
+
+def _exists(db, name):
+    return bool(db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (name,)).fetchone())
+
+
+def get(db, room):
+    if not room or not _exists(db, 'group_auto_rules'):
+        return None
+    cur = db.execute('SELECT * FROM group_auto_rules WHERE room=?', (int(room),))
+    row = cur.fetchone()
+    return dict(zip((x[0] for x in cur.description), row)) if row else None
+
+
+def is_active_auto(db, room):
+    r = get(db, room)
+    return bool(r and r['mode'] in ('at_auto', 'all_auto') and r.get('grant_id'))
+
+
+def active_group_scopes(db):
+    """Return active group model scopes [(room, 0, grant_id, epoch, UNTIL_REVOKED), ...] for draft_session."""
+    if not _exists(db, 'group_auto_rules') or not _exists(db, 'inbox_draft_consent') or not _exists(db, 'inbox_group_grants'):
+        return []
+    import ai_config as cfg
+    c = db.execute(
+        'SELECT epoch FROM inbox_draft_consent WHERE id=1 AND enabled=1 AND model=? AND endpoint=?',
+        (cfg.DEFAULT_MODEL, cfg.DEFAULT_BASE_URL),
+    ).fetchone()
+    if not c:
+        return []
+    epoch = c[0]
+    rows = db.execute(
+        """SELECT g.room, g.grant_id, g.mode FROM group_auto_rules g
+           JOIN conversations cv ON cv.id=g.room AND cv.kind='group' AND cv.platform='dingtalk'
+             AND cv.account_id='default' AND cv.identity_status IN ('confirmed','inferred')
+           JOIN inbox_group_grants ig ON ig.room=g.room AND ig.epoch=?
+           WHERE g.mode IN ('at_auto','all_auto','draft')""",
+        (epoch,),
+    ).fetchall()
+    out = []
+    for rid, gid, mode in rows:
+        tok = gid if (mode in ('at_auto', 'all_auto') and gid) else f'grp-draft-{rid}'
+        out.append((int(rid), 0, tok, epoch, dm.UNTIL_REVOKED))
+    return out
+
+
+def self_aliases(db):
+    """Collect known display names / labels for the local user (self) to recognize @本人."""
+    names = set()
+    try:
+        for row in db.execute(
+            "SELECT coalesce(display_name,''), coalesce(name,'') FROM people WHERE (kind='self' OR id=1) AND platform='dingtalk'"
+        ).fetchall():
+            for x in row:
+                x = str(x or '').strip()
+                if x and x not in ('本人', '我', 'self', '未知'):
+                    names.add(x)
+    except Exception:
+        pass
+    try:
+        for (lbl,) in db.execute(
+            "SELECT DISTINCT coalesce(display_name, label, '') FROM identities WHERE (person=1 OR sender_type='self')"
+        ).fetchall():
+            lbl = str(lbl or '').strip()
+            if lbl and lbl not in ('本人', '我', 'self', '未知'):
+                names.add(lbl)
+    except Exception:
+        pass
+    try:
+        import hashlib as _hl
+        bound_hash = ''
+        if _exists(db, 'sync_state'):
+            _br = db.execute("SELECT value FROM sync_state WHERE key='verified_account_binding'").fetchone()
+            if _br and _br[0]:
+                try:
+                    _bj = json.loads(_br[0])
+                    if isinstance(_bj, dict) and _bj.get('verified'):
+                        bound_hash = str(_bj.get('self_label_hash') or '').strip()
+                        _sl = str(_bj.get('self_label') or '').strip()
+                        if _sl and _sl not in ('本人', '我', 'self', '未知'):
+                            names.add(_sl)
+                except Exception:
+                    pass
+        _generic_hashes = {
+            _hl.sha256('我'.encode('utf-8')).hexdigest()[:16],
+            _hl.sha256('本人'.encode('utf-8')).hexdigest()[:16],
+        }
+        for (ctitle,) in db.execute(
+            "SELECT title FROM conversations WHERE platform='dingtalk' AND account_id='default' AND (title LIKE '我（%)' OR title LIKE '我（%）' OR title LIKE '我(%)')"
+        ).fetchall():
+            _m = re.match(r'^我[（(]([^）)]{1,24})[）)]$', str(ctitle or '').strip())
+            if _m:
+                _cand = _m.group(1).strip()
+                if _cand and _cand not in ('本人', '我', 'self', '未知'):
+                    _cand_hashes = {
+                        _hl.sha256(_cand.encode('utf-8')).hexdigest()[:16],
+                        _hl.sha256(str(ctitle or '').strip().encode('utf-8')).hexdigest()[:16],
+                    }
+                    if (not bound_hash) or (bound_hash in _generic_hashes) or (bound_hash in _cand_hashes):
+                        names.add(_cand)
+    except Exception:
+        pass
+    try:
+        h = svc.read_health()
+        sl = str(h.get('self_label') or '').strip()
+        if sl and sl not in ('本人', '我', 'self', '未知'):
+            names.add(sl)
+    except Exception:
+        pass
+    return names
+
+
+def is_addressed_to_self(db, room, ids):
+    """Check whether any message in `ids` explicitly @mentions or quotes/replies to self.
+    Strictly rejects @all / @所有人 and rejects @other_member."""
+    if not ids:
+        return False
+    q = ','.join('?' * len(ids))
+    bodies = db.execute(f"SELECT id, coalesce(body,'') FROM context_events WHERE room=? AND id IN ({q})", (int(room), *ids)).fetchall()
+    if not bodies:
+        return False
+
+    # Reject @all / @所有人 unconditionally
+    for _, b in bodies:
+        if MENTION_ALL_RE.search(b or ''):
+            return False
+
+    directed_eids = set()
+    if _exists(db, 'message_relations'):
+        rows = db.execute(
+            f"""SELECT m.event_id, p.kind, m.confidence FROM message_relations m
+                LEFT JOIN people p ON p.id=m.target_person_id AND p.platform='dingtalk' AND p.account_id='default'
+                WHERE m.room=? AND m.active=1 AND m.event_id IN ({q})
+                  AND m.relation_type IN ('mention','at_mention','quote','reply_to','quote_reply')""",
+            (int(room), *ids),
+        ).fetchall()
+        for eid, pkind, conf in rows:
+            if pkind == 'self' and (conf or 0) >= 0.75:
+                directed_eids.add(int(eid))
+
+    aliases = self_aliases(db)
+    for eid, b in bodies:
+        tokens = AT_TOKEN_RE.findall(b or '')
+        if tokens:
+            matched_self = any(
+                any(tok == al or al in tok or tok in al for al in aliases)
+                for tok in tokens
+            ) if aliases else False
+            if matched_self:
+                directed_eids.add(int(eid))
+            elif int(eid) not in directed_eids:
+                # Explicitly @mentioned someone else -> NEVER treat as addressed to self!
+                return False
+    return bool(directed_eids)
+
+
+def has_mention_other_or_all(db, room, ids):
+    """Return True if any message in `ids` mentions @all/@所有人 or explicitly @mentions another member."""
+    if not ids:
+        return False
+    q = ','.join('?' * len(ids))
+    bodies = db.execute(f"SELECT id, coalesce(body,'') FROM context_events WHERE room=? AND id IN ({q})", (int(room), *ids)).fetchall()
+    aliases = self_aliases(db)
+    self_rel_eids = set()
+    if _exists(db, 'message_relations'):
+        for (eid,) in db.execute(
+            f"""SELECT m.event_id FROM message_relations m
+                JOIN people p ON p.id=m.target_person_id AND p.kind='self'
+                WHERE m.room=? AND m.active=1 AND m.event_id IN ({q})
+                  AND m.relation_type IN ('mention','at_mention','quote','reply_to','quote_reply')""",
+            (int(room), *ids),
+        ).fetchall():
+            self_rel_eids.add(int(eid))
+    for eid, b in bodies:
+        if MENTION_ALL_RE.search(b or ''):
+            return True
+        tokens = AT_TOKEN_RE.findall(b or '')
+        if tokens:
+            if int(eid) in self_rel_eids and len(tokens) == 1:
+                continue
+            matched_self = bool(aliases) and all(
+                any(tok == al or al in tok or tok in al for al in aliases) for tok in tokens
+            )
+            if not matched_self:
+                return True
+    return False
+
+
+def verified_group_speaker(db, room, ids, person, mode):
+    """Verify all messages in `ids` come from one verified human group member,
+    respecting @all / @other rejection and at_auto vs all_auto rules."""
+    import inbox_pipeline as inbox
+    if not person or not ids or not inbox.current(db, room, ids):
+        return False
+    q = ','.join('?' * len(ids))
+    rows = db.execute(
+        f"""SELECT e.id, i.id, coalesce(l.person_id, i.person) FROM context_events e
+            JOIN identities i ON i.id=e.author AND i.room=e.room
+            LEFT JOIN identity_links l ON l.identity_id=i.id
+            WHERE e.room=? AND e.id IN ({q}) AND e.direction='other'
+              AND coalesce(e.message_key,'')!='' AND i.sender_type='human'
+              AND coalesce(l.person_id, i.person)=? AND coalesce(i.auto_link_blocked,0)=0
+            ORDER BY e.position, e.id""",
+        (int(room), *ids, int(person)),
+    ).fetchall()
+    if [x[0] for x in rows] != list(ids) or len({x[1] for x in rows}) != 1:
+        return False
+    if has_mention_other_or_all(db, room, ids):
+        return False
+    if mode == 'all_auto':
+        return True
+    if mode in ('at_auto', 'draft'):
+        return is_addressed_to_self(db, room, ids)
+    return False
+
+
+def save_group_rule(db, room, mode, *, style='natural', gap=8, actor='user'):
+    """Explicitly configure a DingTalk group chat's auto-reply / review / listen / off mode.
+    Immediately updates inbox_group_grants, room_execution_policies, and real_send_authorized_rooms."""
+    import dm_modes
+    import inbox_pipeline as inbox
+    if mode not in GROUP_MODES:
+        raise ValueError('无效的群聊回复模式')
+    if style not in dm.STYLES:
+        style = 'natural'
+    if gap not in dm.GAPS:
+        gap = 8
+    rid = int(room)
+    c = db.execute(
+        "SELECT id, title, kind, coalesce(identity_status,'confirmed') FROM conversations WHERE id=? AND platform='dingtalk' AND account_id='default'",
+        (rid,),
+    ).fetchone()
+    if not c or c[2] != 'group':
+        raise ValueError('目标会话不是有效的钉钉群聊')
+    if c[3] not in ('confirmed', 'inferred'):
+        raise ValueError('群聊存在同名冲突或身份未确认，暂不可启用自动回复')
+
+    install(db)
+    inbox.install(db)
+    RSE.install_phase5_tables(db)
+    rp.install_policy_table(db)
+
+    now = time.time()
+    rev = uuid.uuid4().hex
+    gid = f'grp-{uuid.uuid4().hex}' if mode in ('at_auto', 'all_auto') else None
+
+    if mode in ('at_auto', 'all_auto', 'draft'):
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            if not inbox.consent(db)[0]:
+                c_res = inbox.set_consent(db, True, _locked=True)
+                if not c_res.get('ok'):
+                    raise ValueError(c_res.get('error') or '未能激活后台 GPT 草稿授权')
+            c_row = db.execute("SELECT epoch FROM inbox_draft_consent WHERE id=1 AND enabled=1").fetchone()
+            if not c_row:
+                raise ValueError('未能激活后台 GPT 草稿授权')
+            epoch = c_row[0]
+            floor = db.execute('SELECT coalesce(max(id),0) FROM events').fetchone()[0]
+            db.execute(
+                'INSERT OR REPLACE INTO group_auto_rules(room,revision,mode,style,gap,changed,floor,grant_id) VALUES(?,?,?,?,?,?,?,?)',
+                (rid, rev, mode, style, gap, now, floor, gid),
+            )
+            db.execute(
+                'INSERT OR REPLACE INTO inbox_group_grants(room,epoch,event_floor,granted_at) VALUES(?,?,?,?)',
+                (rid, epoch, floor, now),
+            )
+            # Update room & global policies atomically in the SAME transaction so GPT consent rolls back on error!
+            rmode = 'allow_low_risk_auto_reply' if mode in ('at_auto', 'all_auto') else 'require_manual_review'
+            res_rm = rp.set_room_execution_policy(db, rid, room_kind='group', mode=rmode, actor=actor, _locked=True)
+            if not res_rm.get('ok'):
+                raise ValueError(res_rm.get('error') or '群聊策略保存失败')
+            gpol = rp.get_global_execution_policy(db)
+            if not gpol.get('allow_group_processing', True):
+                rp.save_global_execution_policy(db, {'allow_group_processing': True}, actor=actor, _locked=True)
+            rpol = RSE.get_real_send_policy(db)
+            auth_rooms = sorted(set(int(x) for x in (rpol.get('real_send_authorized_rooms') or [])) | {rid})
+            if rid not in (rpol.get('real_send_authorized_rooms') or []):
+                RSE.save_real_send_policy(db, {'real_send_authorized_rooms': auth_rooms}, actor=actor, _locked=True)
+            RSE.save_real_send_policy(db, {'real_send_authorized_rooms': auth_rooms}, actor=actor)
+            new_rpol = RSE.get_real_send_policy(db)
+            if _exists(db, 'ack_grants'):
+                with db:
+                    db.execute(
+                        "UPDATE ack_grants SET boot=?, version=? WHERE expires=?",
+                        (new_rpol['boot_session_id'], new_rpol['version_no'], dm.UNTIL_REVOKED),
+                    )
+        return {
+            'ok': True, 'room_id': rid, 'title': c[1], 'mode': mode,
+            'mode_zh': GROUP_MODES[mode], 'grant_id': gid,
+            'message': f'已保存群聊「{c[1]}」设置：{GROUP_MODES[mode]}（仅对新消息生效，风险消息自动转人工确认）。',
+        }
+
+    # Turning off / listen-only: revoke group grant & invalidate queued tasks!
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        floor = db.execute('SELECT coalesce(max(id),0) FROM events').fetchone()[0]
+        db.execute(
+            'INSERT OR REPLACE INTO group_auto_rules(room,revision,mode,style,gap,changed,floor,grant_id) VALUES(?,?,?,?,?,?,?,NULL)',
+            (rid, rev, mode, style, gap, now, floor),
+        )
+        db.execute('DELETE FROM inbox_group_grants WHERE room=?', (rid,))
+        dm.invalidate_pending_tasks_locked(db, rid, 'off' if mode == 'off' else 'listen')
+    rp.set_room_execution_policy(db, rid, room_kind='group', mode=('never_auto_reply' if mode == 'off' else 'listen_only'), actor=actor)
+    return {
+        'ok': True, 'room_id': rid, 'title': c[1], 'mode': mode,
+        'mode_zh': GROUP_MODES[mode], 'grant_id': None,
+        'message': f'已关闭群聊「{c[1]}」自动回复：{GROUP_MODES[mode]}。',
+    }
+
+
+def group_status_map(db):
+    """Return {room_id_str: {mode, mode_zh, plain_status, grant_active}} for all DingTalk group chats."""
+    out = {}
+    rows = db.execute(
+        "SELECT id, title, coalesce(identity_status,'confirmed') FROM conversations WHERE kind='group' AND platform='dingtalk' AND account_id='default' ORDER BY id"
+    ).fetchall()
+    for rid, title, idst in rows:
+        r = get(db, rid)
+        if not r:
+            rpol = rp.get_room_execution_policy(db, rid)
+            pm = rpol.get('mode', 'inherit_global')
+            if pm == 'forbid_ai':
+                st = '⚪ 禁止 AI 读取'
+            elif pm == 'temp_paused':
+                st = '🟠 临时暂停中'
+            elif pm == 'never_auto_reply':
+                st = '⚪ 永不自动回复'
+            else:
+                st = '🔵 仅记录不回复'
+            out[str(rid)] = {'room_id': rid, 'title': title, 'mode': 'listen', 'mode_zh': '仅记录不回复', 'plain_status': st, 'grant_active': False}
+        else:
+            m = r['mode']
+            st_map = {
+                'at_auto': '🟢 自动回复（仅 @我）',
+                'all_auto': '🟢 自动回复（群内低风险）',
+                'draft': '🟢 人工审核（弹窗确认）',
+                'listen': '🔵 仅记录不回复',
+                'off': '⚪ 已关闭',
+            }
+            out[str(rid)] = {
+                'room_id': rid, 'title': title, 'mode': m,
+                'mode_zh': GROUP_MODES.get(m, m),
+                'plain_status': st_map.get(m, m),
+                'grant_active': bool(m in ('at_auto', 'all_auto') and r.get('grant_id')),
+            }
+    return out

@@ -1,0 +1,1033 @@
+"""Zero-touch autopilot lifecycle, pending review cards, and user-confirmed review reply dispatch."""
+import json
+import os
+import config as rp_config
+from pathlib import Path
+import subprocess
+import time
+
+import auto_sync
+import dingtalk_send_adapter as DSA
+import dm_modes
+import draft_session
+import inbox_pipeline as inbox
+import listener_service as svc
+import personal_rules as dm
+import real_send_executor as RSE
+import reply_policy as rp
+import review_handoff as rh
+
+HERE = Path(__file__).resolve().parent
+POPUP_HELPER = HERE / 'review_popup'
+
+REASON_ZH = {
+    'review_draft': '该联系人设为「人工审核」',
+    'finance': '涉及金额、报价或付款，需您确认',
+    'legal': '涉及合同或法律条款，需您确认',
+    'promise': '涉及时间安排或工作承诺，需您确认',
+    'complaint': '涉及投诉或敏感反馈，需您确认',
+    'confidential': '涉及隐私或敏感凭证，请本人亲自处理',
+    'custom_high': '命中您的自定义高风险词库，请您确认后发送',
+    'policy': '联系人策略要求人工确认',
+    'decision': '助手判断需由您亲自确认',
+    'output': '回复内容触发安全复核，请您确认',
+    'identity': '联系人或会话身份待核实',
+    'changed': '联系人授权或身份发生变化',
+    'scope': '超出低风险自动回复范围',
+    'prior': '该会话有前一事项待处理',
+    'unverified': '消息完整性尚未核实',
+    'interrupted': '上次生成中断，请人工核对',
+    'ai_failed': 'AI 暂时未能生成回复，请您直接确认或手动回复',
+    'keychain_blocked': '需要解锁一次电脑钥匙串后才能自动生成回复',
+    'timeout_unknown': '模型响应超时，为防重复已转由您亲自确认',
+    'send_uncertain': '发送结果暂未确认，请先在钉钉检查是否已发出，切勿盲目重发',
+}
+
+
+def ensure_runtime_ready(db, *, allow_start_listener=False):
+    """Silently ensure background listener is running and return plain-Chinese status.
+    P0-05: NEVER silently re-enables a user-disabled GPT master consent on startup!
+    Never modifies TCC permissions, never re-signs binaries, never sends messages.
+    """
+    actions = []
+    if allow_start_listener and not svc.STOP.exists():
+        try:
+            if not (svc.loaded() and svc.busy()):
+                svc.start()
+                actions.append('listener_started')
+        except (SystemExit, Exception):
+            pass
+
+    return autopilot_summary(db, svc.read_health(), actions=actions)
+
+
+def pause_autopilot(db, *, minutes=15, reason=''):
+    """P1-04: Pause automatic replies for `minutes` (0 = indefinite until manual resume)."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_state'").fetchone():
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS sync_state(key TEXT PRIMARY KEY, value TEXT)")
+    now = time.time()
+    until_ts = (now + float(minutes) * 60.0) if float(minutes or 0) > 0 else 9999999999.0
+    label = reason or (f'手动暂停 {int(minutes)} 分钟' if float(minutes or 0) > 0 else '手动暂停全部自动回复')
+    with db:
+        db.execute("INSERT OR REPLACE INTO sync_state(key,value) VALUES('autopilot_pause_until',?)", (str(until_ts),))
+        db.execute("INSERT OR REPLACE INTO sync_state(key,value) VALUES('autopilot_pause_reason',?)", (label,))
+    try:
+        auto_sync.set_global_pause(db, True, reason=label)
+    except Exception:
+        pass
+    return {'ok': True, 'paused': True, 'pause_until': until_ts, 'reason': label, 'message': f'已暂停自动回复（{label}）'}
+
+
+def resume_autopilot(db):
+    """P1-04: Resume automatic replies cleanly."""
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_state'").fetchone():
+        with db:
+            db.execute("DELETE FROM sync_state WHERE key IN ('autopilot_pause_until','autopilot_pause_reason')")
+    try:
+        auto_sync.set_global_pause(db, False, reason='')
+    except Exception:
+        pass
+    return {'ok': True, 'paused': False, 'message': '已恢复自动回复运行'}
+
+
+def is_autopilot_paused(db, *, now_ts=None):
+    """Check timed pause state; auto-clears expired timed pauses cleanly."""
+    ts = float(now_ts if now_ts is not None else time.time())
+    if not dm_modes.exists(db, 'sync_state'):
+        return False, 0.0, ''
+    r_u = db.execute("SELECT value FROM sync_state WHERE key='autopilot_pause_until'").fetchone()
+    if not r_u:
+        return False, 0.0, ''
+    try:
+        until_ts = float(r_u[0])
+    except (ValueError, TypeError):
+        return False, 0.0, ''
+    if ts >= until_ts:
+        if not db.in_transaction:
+            try:
+                resume_autopilot(db)
+            except Exception:
+                pass
+        return False, 0.0, ''
+    r_r = db.execute("SELECT value FROM sync_state WHERE key='autopilot_pause_reason'").fetchone()
+    return True, until_ts, (str(r_r[0]) if r_r else '已暂停')
+
+
+LOGIN_LAUNCH_AGENT_LABEL = 'app.replypilot.desktop.workbench'
+LOGIN_LAUNCH_AGENT_PLIST = Path.home() / 'Library' / 'LaunchAgents' / f'{LOGIN_LAUNCH_AGENT_LABEL}.plist'
+
+
+def get_login_autostart_status():
+    """P0-07: Check whether macOS login auto-start (hidden to menu bar) is enabled."""
+    return bool(LOGIN_LAUNCH_AGENT_PLIST.is_file())
+
+
+def set_login_autostart(enabled):
+    """P0-07: Enable or disable standard macOS LaunchAgent launching 信笺助手.app --start-hidden on login."""
+    import plistlib
+    if not enabled:
+        try:
+            LOGIN_LAUNCH_AGENT_PLIST.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {'ok': True, 'enabled': False, 'message': '已关闭登录后自动启动'}
+    try:
+        LOGIN_LAUNCH_AGENT_PLIST.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            'Label': LOGIN_LAUNCH_AGENT_LABEL,
+            'ProgramArguments': [str(rp_config.APP_EXEC), '--start-hidden'],
+            'RunAtLoad': True,
+            'KeepAlive': False,
+        }
+        with LOGIN_LAUNCH_AGENT_PLIST.open('wb') as f:
+            plistlib.dump(payload, f)
+        return {'ok': True, 'enabled': True, 'path': str(LOGIN_LAUNCH_AGENT_PLIST), 'message': '已开启登录后自动启动（启动后静默常驻菜单栏）'}
+    except OSError as exc:
+        return {'ok': False, 'enabled': False, 'message': f'设置登录自启失败：{exc}'}
+
+
+def autopilot_summary(db, health=None, *, actions=None):
+    """P0-02/P0-07/P0-08/P1-04/P1-05: Return a single calm, plain-Chinese status object for workbench & macOS menu bar."""
+    import ai_assistant as ai
+    import deploy_formal_app as dfa
+    import message_ledger as ml
+    h = health if isinstance(health, dict) else svc.read_health()
+    ov = dm_modes.compute_runtime_overview(db, h)
+    sm = ov.get('summary') or {}
+    listener_ok = bool(sm.get('listener_ok'))
+    gpt_ready = bool(ov.get('gpt_ready'))
+    gpt_restoring = bool(ov.get('gpt_restoring'))
+    needs_keychain = bool(ov.get('gpt_needs_keychain'))
+    auto_cfg = int(sm.get('configured_auto_count') or 0)
+    auto_auth = int(sm.get('authorized_auto_count') or 0)
+    auto_live = int(sm.get('actual_auto_count') or 0)
+    auth_err_cnt = int(sm.get('auth_error_contacts') or 0)
+    sync_err_cnt = int(sm.get('sync_error_rooms') or 0)
+    pending_reviews = int(sm.get('pending_review_count') or 0)
+
+    rpol = RSE.get_real_send_policy(db)
+    gpol = rp.get_global_execution_policy(db)
+    emergency = bool(rpol.get('real_send_emergency_stop') or gpol.get('emergency_stop_active'))
+    paused, pause_until, pause_reason = is_autopilot_paused(db)
+    pause_rem_min = max(0, int((pause_until - time.time() + 59) // 60)) if (paused and pause_until < 9e9) else 0
+
+    ai_detail = h.get('draft_access_detail') if isinstance(h.get('draft_access_detail'), dict) else draft_session.status_detail(db)
+    today_stats = ml.query_today_summary(db)
+    try:
+        cost_sum = ai.get_cost_summary(db)
+        today_cost = cost_sum.get('daily_cost_display') or '¥0.0000'
+    except Exception:
+        today_cost = '¥0.0000'
+
+    try:
+        ver_details = dfa.collect_version_details(h)
+    except Exception:
+        ver_details = {'all_consistent': True, 'needs_restart': False, 'summary_zh': 'v4.0'}
+
+    needs_action = False
+    action_type = ''
+    action_label = ''
+    status_color = 'green'
+    if emergency:
+        dot, status_color = '🔴', 'red'
+        text = '已紧急暂停 · 所有自动回复均已停止'
+        needs_action = True
+        action_type = 'resume_emergency'
+        action_label = '恢复运行'
+    elif paused:
+        dot, status_color = '⚪', 'gray'
+        rem_txt = f'（剩余约 {pause_rem_min} 分钟）' if pause_rem_min > 0 else ''
+        text = f'已暂停自动回复{rem_txt} · 仅记录消息'
+        needs_action = True
+        action_type = 'resume_autopilot'
+        action_label = '恢复运行'
+    elif h.get('storage_ok') is False:
+        dot, status_color = '🔴', 'red'
+        text = '外接盘暂未连接 · 已暂停写入，重连后自动恢复'
+        needs_action = True
+    elif not listener_ok:
+        dot, status_color = '🔴', 'red'
+        text = '后台监听正在恢复…（请确认钉钉已打开且外接盘已连接）'
+        needs_action = True
+        action_type = 'start_listener'
+        action_label = '立即恢复监听'
+    elif needs_keychain and (auto_cfg > 0 or any(v in ('natural', 'draft') for v in (ov.get('modes') or {}).values())):
+        dot, status_color = '🟡', 'yellow'
+        text = '需要点一次钥匙串「始终允许」以启用后台 GPT'
+        needs_action = True
+        action_type = 'unlock_keychain'
+        action_label = '解锁钥匙串'
+    elif gpt_restoring:
+        dot, status_color = '🟡', 'yellow'
+        text = f'正在自动恢复 GPT 连接…（自动回复已开 {auto_cfg} 人）'
+    elif pending_reviews > 0:
+        dot, status_color = '🔵', 'blue'
+        text = f'待您确认 {pending_reviews} 条特殊消息 · 自动回复 {auto_live}/{auto_cfg} 人'
+    elif auto_cfg > 0 and auto_live == 0:
+        dot, status_color = '🟡', 'yellow'
+        text = f'自动回复暂停中（0/{auto_cfg} 人运行 · 授权异常 {auth_err_cnt} 人）'
+    else:
+        dot, status_color = '🟢', 'green'
+        extra = f' · 授权异常 {auth_err_cnt} 人' if auth_err_cnt > 0 else ' · 一切安静运行'
+        text = f'后台自动托管中 · 自动回复 {auto_live}/{auto_cfg} 人{extra}'
+
+    today_line = (
+        f"今日：来信 {today_stats['received_rounds']} 轮({today_stats['received_messages']}条) · "
+        f"自动回 {today_stats['auto_replied_rounds']} · 待确认 {pending_reviews} · 失败 {today_stats['failed_rounds']} · {today_cost}"
+    )
+
+    home_status = {
+        'overall_label': '正常运行' if (listener_ok and gpt_ready and not emergency and not paused) else ('已暂停' if (paused or emergency) else '需关注'),
+        'listener': '正常' if listener_ok else ('已停止' if svc.STOP.exists() else '异常'),
+        'gpt_service': sm.get('gpt_service') or ('已就绪' if gpt_ready else '未就绪'),
+        'auto_reply_text': f'{auto_live}/{auto_cfg} 人运行（已授权 {auto_auth} 人）',
+        'manual_review_text': f'{pending_reviews} 条待处理',
+        'sync_error_text': f'{sync_err_cnt} 个会话',
+        'auth_error_text': f'{auth_err_cnt} 位联系人',
+        'configured_auto': auto_cfg,
+        'authorized_auto': auto_auth,
+        'actual_auto': auto_live,
+        'pending_reviews': pending_reviews,
+        'sync_errors': sync_err_cnt,
+        'auth_errors': auth_err_cnt,
+    }
+
+    return {
+        'ok': True,
+        'dot': dot,
+        'status_color': status_color,
+        'status_text': f'{dot} {text}',
+        'today_line': today_line,
+        'today': today_stats,
+        'today_cost_display': today_cost,
+        'home_status': home_status,
+        'version_details': ver_details,
+        'login_autostart': get_login_autostart_status(),
+        'ai_service_state': ai_detail.get('ai_service_state', 'configured'),
+        'ai_plain_status': ai_detail.get('plain_status_zh', ''),
+        'listener_ok': listener_ok,
+        'gpt_ready': gpt_ready,
+        'gpt_restoring': gpt_restoring,
+        'gpt_needs_keychain': needs_keychain,
+        'emergency_stop': emergency,
+        'paused': paused,
+        'pause_until': pause_until if paused else 0.0,
+        'pause_reason': pause_reason,
+        'pause_remaining_min': pause_rem_min,
+        'configured_auto_count': auto_cfg,
+        'authorized_auto_count': auto_auth,
+        'actual_auto_count': auto_live,
+        'auth_error_contacts': auth_err_cnt,
+        'sync_error_rooms': sync_err_cnt,
+        'pending_review_count': pending_reviews,
+        'failed_count': today_stats['failed_rounds'],
+        'unclassified_count': int(ov.get('unclassified_count') or 0),
+        'needs_action': needs_action,
+        'action_type': action_type,
+        'action_label': action_label,
+        'actions_taken': actions or [],
+    }
+
+
+def pending_review_cards(db, health=None):
+    """Build complete, human-friendly review cards for both the floating popup and the workbench."""
+    import desk_rules
+    h = health if isinstance(health, dict) else svc.read_health()
+    groups = desk_rules.review_groups(db)
+    cards = []
+    active_room_id = h.get('active_room_id') if h.get('session_verified') else None
+
+    for g in groups:
+        room = int(g['room'])
+        ids = [int(x) for x in g['ids']]
+        tail = int(ids[-1])
+        reason = str(g.get('reason') or 'review_draft')
+        title = str(g.get('title') or f'会话 #{room}')
+        stamp = float(g.get('stamp') or time.time())
+
+        # Resolve peer person_id + style + trigger message bodies
+        rule = dm.get(db, room) or {}
+        person_id = rule.get('person')
+        style = rule.get('style') or 'natural'
+        if person_id is None:
+            prow = db.execute(
+                """SELECT coalesce(l.person_id, i.person) FROM context_events e
+                   LEFT JOIN identities i ON i.id=e.author
+                   LEFT JOIN identity_links l ON l.identity_id=e.author
+                   WHERE e.id=?""",
+                (tail,),
+            ).fetchone()
+            if prow and prow[0] is not None:
+                person_id = int(prow[0])
+
+        # Load event_ids from inbox_draft_jobs if available (captures merged burst!)
+        job_ids = list(ids)
+        draft_id = None
+        if dm_modes.exists(db, 'inbox_draft_jobs'):
+            jrow = db.execute(
+                "SELECT event_ids, draft_id FROM inbox_draft_jobs WHERE tail=? AND room=? LIMIT 1",
+                (tail, room),
+            ).fetchone()
+            if jrow:
+                try:
+                    parsed = [int(x) for x in json.loads(jrow[0] or '[]') if int(x) > 0]
+                    if parsed:
+                        job_ids = parsed
+                except Exception:
+                    pass
+                draft_id = jrow[1]
+
+        parts = dm.bodies(db, room, job_ids)
+        if not parts:
+            parts = dm.bodies(db, room, [tail])
+        incoming_text = '\n'.join(p for p in parts if p).strip() or '（对方发来一条消息，请在钉钉核对）'
+
+        # Suggested reply: prefer valid non-empty AI draft; when user enabled draft_all_risks, show AI draft for ALL risk levels!
+        all_risks = inbox.draft_all_risks_enabled(db)
+        suggested = ''
+        risk = dm.risk(parts, db=db)
+        if (all_risks or risk != 'confidential') and draft_id and dm_modes.exists(db, 'ai_reply_drafts'):
+            drow = db.execute(
+                "SELECT coalesce(edited_text, original_text, ''), coalesce(risk_level,'') FROM ai_reply_drafts WHERE id=? AND validity_state='valid' LIMIT 1",
+                (draft_id,),
+            ).fetchone()
+            if drow and str(drow[0]).strip() and (all_risks or (drow[1] != 'critical' and not dm.risk([str(drow[0])]))):
+                suggested = str(drow[0]).strip()
+        if not suggested:
+            if risk == 'confidential' and not all_risks:
+                suggested = '涉及敏感或隐私信息，建议您打开钉钉核实后亲自回复。'
+            else:
+                suggested = rh.compose_safe_review_draft(
+                    db, room, person_id or 0, reason, risk, parts, style=style
+                )
+
+        handoff_state = ''
+        if dm_modes.exists(db, 'review_handoffs'):
+            hr = db.execute("SELECT state FROM review_handoffs WHERE tail=? LIMIT 1", (tail,)).fetchone()
+            if hr:
+                handoff_state = str(hr[0] or '')
+
+        cards.append({
+            'selection': g['selection'],
+            'tail': tail,
+            'room': room,
+            'person': person_id,
+            'title': title,
+            'reason': reason,
+            'reason_zh': REASON_ZH.get(reason, dm.REASONS.get(reason, '需要您人工确认')),
+            'risk': risk or '',
+            'is_confidential': (risk == 'confidential' and not all_risks),
+            'event_ids': job_ids,
+            'incoming_text': incoming_text,
+            'suggested_reply': suggested,
+            'stamp': stamp,
+            'stamp_str': time.strftime('%m/%d %H:%M', time.localtime(stamp)),
+            'is_active_room': bool(active_room_id == room),
+            'handoff_state': handoff_state,
+            'filled_in_dingtalk': bool(handoff_state == 'filled'),
+        })
+    return cards
+
+
+def fill_review_draft(db, selection, body, *, health=None, native_fn=None):
+    """Fill the reviewed reply text into DingTalk's input box WITHOUT sending!
+    User inspects/edits in DingTalk and presses Enter themselves; NEVER submits or overwrites user text."""
+    import review_handoff as rh
+    norm_body = DSA.normalize_message_text(body or '')
+    if not norm_body:
+        return {'ok': False, 'filled': False, 'message': '回复内容不能为空。'}
+
+    cards = pending_review_cards(db, health)
+    card = next((c for c in cards if str(c['selection']) == str(selection)), None)
+    if not card:
+        return {'ok': False, 'filled': False, 'message': '该待处理消息已被处理或已更新，请刷新。'}
+    if card.get('is_confidential'):
+        return {'ok': False, 'filled': False, 'need_switch_chat': True, 'title': card['title'],
+                'body': '', 'message': '涉及敏感/隐私信息，已为您打开钉钉，请亲自核对回复。'}
+
+    room = int(card['room'])
+    tail = int(card['tail'])
+    title = card['title']
+    h = health if isinstance(health, dict) else svc.read_health()
+    if not h.get('dingtalk_pid') or not h.get('window_number') or h.get('active_room_id') != room or not h.get('session_verified'):
+        return {
+            'ok': False, 'filled': False, 'need_switch_chat': True,
+            'room': room, 'title': title, 'body': norm_body,
+            'message': f'钉钉当前不在「{title}」聊天页；已为您复制回复并打开钉钉，切到该聊天后粘贴即可（不会自动发送）。',
+        }
+
+    # If already filled with this exact text, simply bring DingTalk forward for user confirmation!
+    rh._ensure_handoff_table(db)
+    prev = db.execute("SELECT state, coalesce(filled_body,'') FROM review_handoffs WHERE tail=?", (tail,)).fetchone()
+    if prev and prev[0] == 'filled' and prev[1] == norm_body:
+        return {
+            'ok': True, 'filled': True, 'already_filled': True, 'title': title,
+            'message': f'已填入「{title}」的钉钉输入框（未发送），请切到钉钉核对后按回车发送。',
+        }
+
+    call_native = native_fn if native_fn is not None else rh.native
+    data = dict(win=int(h['window_number']), pid=int(h['dingtalk_pid']), title=title)
+    st = call_native('probe', data)
+    if st == 'occupied':
+        return {
+            'ok': False, 'filled': False, 'occupied': True, 'title': title, 'body': norm_body,
+            'message': f'「{title}」的钉钉输入框已有文字，为防覆盖未写入；已切到钉钉，请亲自核对处理。',
+        }
+    if st != 'ready':
+        return {
+            'ok': False, 'filled': False, 'need_switch_chat': True, 'title': title, 'body': norm_body,
+            'message': f'暂未检测到「{title}」空闲输入框；已复制回复并打开钉钉，请切到该聊天后粘贴（不会自动发送）。',
+        }
+    res = call_native('fill', dict(data, body=norm_body))
+    if res == 'filled':
+        with db:
+            db.execute(
+                """INSERT INTO review_handoffs(tail, room, created, state, filled_body)
+                   VALUES(?,?,?,'filled',?)
+                   ON CONFLICT(tail) DO UPDATE SET state='filled', filled_body=excluded.filled_body""",
+                (tail, room, time.time(), norm_body),
+            )
+        try:
+            _write_popup_cards_cache(pending_review_cards(db, h), redact_locked=is_macos_screen_locked())
+        except Exception:
+            pass
+        return {
+            'ok': True, 'filled': True, 'title': title,
+            'message': f'已填入「{title}」的钉钉输入框（未发送），请核对无误后在钉钉按回车发送。',
+        }
+    return {
+        'ok': False, 'filled': False, 'need_switch_chat': True, 'title': title, 'body': norm_body,
+        'message': f'未能自动写入输入框（{res}）；已复制回复并打开钉钉，请手动粘贴确认。',
+    }
+
+
+def send_review_reply(db, selection, body, *, adapter=None, now_ts=None):
+    """Way A: User explicitly reviewed & clicked「确认发送」on a pending review card.
+    Strictly verifies target window/chat/identity through real_send_executor before sending.
+    Never sends to a wrong chat; if DingTalk is on another chat, returns need_switch_chat=True.
+    """
+    import desk_rules
+    ts = float(now_ts if now_ts is not None else time.time())
+    norm_body = DSA.normalize_message_text(body or '')
+    if not norm_body:
+        return {'ok': False, 'sent': False, 'message': '回复内容不能为空。'}
+
+    rpol = RSE.get_real_send_policy(db)
+    gpol = rp.get_global_execution_policy(db)
+    if rpol.get('real_send_emergency_stop') or gpol.get('emergency_stop_active'):
+        return {'ok': False, 'sent': False, 'message': '当前处于紧急暂停状态，未发送。'}
+
+    cards = pending_review_cards(db)
+    card = next((c for c in cards if str(c['selection']) == str(selection)), None)
+    if not card:
+        return {'ok': False, 'sent': False, 'message': '该待处理消息已被处理或已更新，请刷新。'}
+
+    room = int(card['room'])
+    person_id = card.get('person')
+    title = card['title']
+    event_ids = list(card['event_ids'])
+
+    # Homonymous ambiguity & live window verification (ZERO writes yet!)
+    hom = RSE._check_homonymous_ambiguity(db, room, person_id)
+    if not hom.get('ok'):
+        return {'ok': False, 'sent': False, 'message': hom.get('reason_zh') or '会话或联系人身份存在歧义，请在钉钉亲自回复。'}
+
+    ad = adapter if adapter is not None else DSA.DingTalkRealSendAdapter(db=db)
+    vt = ad.validate_target({'room_id': room, 'account_id': 'default'})
+    if not vt.get('ok'):
+        code = str(vt.get('code') or '')
+        why = str(vt.get('reason_zh') or '钉钉当前不在该聊天窗口')
+        need_switch = code in (
+            'title_mismatch', 'active_room_mismatch', 'window_not_found', 'window_minimized',
+            'app_not_running', 'app_hidden', 'other_space', 'non_chat_page',
+            'chat_area_not_found', 'no_single_window', 'room_changed', 'target_room_mismatch',
+        )
+        if need_switch:
+            msg = f'钉钉当前不在与「{title}」的聊天页，已为您复制回复并打开钉钉；点开该聊天后再点一次「确认发送」或直接粘贴发送。'
+        elif code in ('input_box_not_empty', 'input_not_empty', 'composer_not_empty', 'user_typing'):
+            # If the text already sitting in DingTalk is our own pre-filled draft, guide the user cleanly!
+            prefilled_same = False
+            if dm_modes.exists(db, 'review_handoffs'):
+                _pr = db.execute("SELECT state, coalesce(filled_body,'') FROM review_handoffs WHERE tail=?", (int(card['tail']),)).fetchone()
+                if _pr and _pr[0] == 'filled' and _pr[1] == norm_body:
+                    prefilled_same = True
+            if prefilled_same:
+                msg = f'回复已提前填入「{title}」的钉钉输入框（未发送）；已为您打开钉钉，核对后直接按回车发送即可。'
+                return {
+                    'ok': False, 'sent': False, 'already_filled_in_dingtalk': True,
+                    'need_switch_chat': True, 'code': code, 'room': room, 'title': title,
+                    'body': '', 'message': msg,
+                }
+            msg = f'「{title}」的钉钉输入框里已有文字，为防覆盖已暂缓发送；请先清空或在钉钉手动发送。'
+        else:
+            msg = f'暂无法直接发送：{why}'
+        return {
+            'ok': False,
+            'sent': False,
+            'need_switch_chat': need_switch,
+            'code': code,
+            'room': room,
+            'title': title,
+            'body': norm_body,
+            'message': msg,
+        }
+
+    # Explicit user click on「确认发送」for THIS exact review card: ensure manual confirmed send
+    # is permitted for this room so the user never hits a hidden dev-tab toggle!
+    auth_rooms = sorted(set(int(x) for x in (rpol.get('real_send_authorized_rooms') or [])) | {room})
+    auth_contacts = sorted(set(int(x) for x in (rpol.get('real_send_authorized_contacts') or [])) | ({int(person_id)} if person_id else set()))
+    if (not rpol.get('real_manual_send_enabled')
+            or room not in (rpol.get('real_send_authorized_rooms') or [])
+            or (person_id and int(person_id) not in (rpol.get('real_send_authorized_contacts') or []))):
+        RSE.save_real_send_policy(db, {
+            'real_manual_send_enabled': True,
+            'real_send_authorized_rooms': auth_rooms,
+            'real_send_authorized_contacts': auth_contacts,
+        }, actor='user_review_confirm')
+        new_rpol = RSE.get_real_send_policy(db)
+        if dm_modes.exists(db, 'ack_grants'):
+            with db:
+                db.execute(
+                    "UPDATE ack_grants SET boot=?, version=? WHERE expires=?",
+                    (new_rpol['boot_session_id'], new_rpol['version_no'], dm.UNTIL_REVOKED),
+                )
+
+    cr = RSE.create_manual_confirmation(
+        db,
+        room_id=room,
+        body=norm_body,
+        person_id=person_id,
+        trigger_event_ids=event_ids,
+        send_intent='reply_to_message' if event_ids else 'proactive_new',
+        bound_window_number=int(vt.get('window_number') or 0),
+        bound_dingtalk_pid=int(vt.get('dingtalk_pid') or 0),
+        mode='manual_confirmed',
+        ttl_sec=60.0,
+        actor='user_review_popup',
+        now_ts=ts,
+    )
+    if not cr.get('ok'):
+        return {'ok': False, 'sent': False, 'message': cr.get('error') or '无法创建发送确认，请检查会话状态。'}
+
+    cid = cr['confirmation']['confirmation_id']
+    ex = RSE.execute_confirmed_real_send(
+        db,
+        confirmation_id=cid,
+        body=norm_body,
+        room_id=room,
+        person_id=person_id,
+        trigger_event_ids=event_ids,
+        adapter=ad,
+        actor='user_review_popup',
+        now_ts=ts,
+    )
+    final_st = str(ex.get('final_status') or '')
+    if ex.get('ok') and final_st in ('CONFIRMED_LOCAL', 'DELIVERED'):
+        # Settle the review group cleanly (never deleting rows!)
+        try:
+            desk_rules.handle_review(db, selection)
+        except Exception:
+            with db:
+                db.execute(
+                    "UPDATE inbox_review SET handled=? WHERE room=? AND tail=? AND handled IS NULL",
+                    (time.time(), room, int(card['tail'])),
+                )
+        if dm_modes.exists(db, 'review_handoffs'):
+            try:
+                with db:
+                    db.execute(
+                        "UPDATE review_handoffs SET state='sent_by_user_popup' WHERE room=? AND tail=?",
+                        (room, int(card['tail'])),
+                    )
+            except Exception:
+                pass
+        return {
+            'ok': True,
+            'sent': True,
+            'final_status': final_st,
+            'receipt_id': ex.get('receipt_id', ''),
+            'message': f'已发送给「{title}」并标记为已处理。',
+        }
+
+    return {
+        'ok': False,
+        'sent': False,
+        'final_status': final_st,
+        'code': ex.get('code', ''),
+        'message': ex.get('reason_zh') or '发送未确认完成，请打开钉钉核对，切勿重复盲发。',
+    }
+
+
+POPUP_CARDS_FILE = Path('/tmp/replypilot_review_cards.json')
+POPUP_META_FILE = Path('/tmp/replypilot_review_popup.meta')
+
+
+def is_macos_screen_locked():
+    """P1-02: Detect macOS Screen Lock (CGSessionCopyCurrentDictionary) without stealing focus."""
+    if os.environ.get('XINJIAN_SCREEN_LOCKED_TEST') == '1':
+        return True
+    try:
+        import Quartz  # type: ignore
+        d = Quartz.CGSessionCopyCurrentDictionary()
+        return bool(d and d.get('CGSSessionScreenIsLocked'))
+    except Exception:
+        return False
+
+
+def _terminate_pid_and_wait(pid, *, timeout_sec=0.45):
+    try:
+        os.kill(int(pid), 15)
+    except OSError:
+        return False
+    deadline = time.time() + float(timeout_sec)
+    while time.time() < deadline:
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return True
+        time.sleep(0.03)
+    return True
+
+
+def _find_running_review_popup_pids():
+    """Return PIDs of exact `review_popup` helper processes (NEVER touches listener/workbench/WandDraft)."""
+    if not POPUP_HELPER.is_file():
+        return []
+    target = str(POPUP_HELPER.resolve())
+    try:
+        r = subprocess.run(['/usr/bin/pgrep', '-f', target], capture_output=True, text=True, timeout=2)
+        if r.returncode != 0:
+            return []
+        out = []
+        for line in (r.stdout or '').splitlines():
+            line = line.strip()
+            if line.isdigit():
+                p = int(line)
+                if p != os.getpid():
+                    out.append(p)
+        return out
+    except Exception:
+        return []
+
+
+def cleanup_stale_review_popup(expected_build=None, *, scan_orphans=True):
+    """P1-02 / Build 4054: Terminate any stale or legacy-orphan review_popup helper so an old process
+    holding the single-instance flock can NEVER silently block new high-risk desktop popups."""
+    import build_version as _bv
+    want = str(expected_build or _bv.CODE_BUILD_VERSION)
+    want_mtime = None
+    try:
+        if POPUP_HELPER.is_file():
+            want_mtime = int(POPUP_HELPER.stat().st_mtime)
+    except OSError:
+        want_mtime = None
+
+    killed_any = False
+    valid_meta_pid = None
+    try:
+        if POPUP_META_FILE.is_file():
+            meta = json.loads(POPUP_META_FILE.read_text(encoding='utf-8'))
+            old_pid = int(meta.get('pid') or 0)
+            old_ver = str(meta.get('build') or '')
+            old_mtime = meta.get('binary_mtime')
+            mtime_mismatch = (
+                want_mtime is not None
+                and old_mtime is not None
+                and int(old_mtime) != int(want_mtime)
+            )
+            if old_pid > 0 and (old_ver != want or mtime_mismatch):
+                if _terminate_pid_and_wait(old_pid):
+                    killed_any = True
+                try:
+                    POPUP_META_FILE.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            elif old_pid > 0:
+                valid_meta_pid = old_pid
+    except Exception:
+        pass
+
+    if scan_orphans and os.environ.get('XINJIAN_NO_POPUP') != '1':
+        for pid in _find_running_review_popup_pids():
+            if valid_meta_pid is None or pid != valid_meta_pid:
+                if _terminate_pid_and_wait(pid):
+                    killed_any = True
+    return killed_any
+
+
+def refresh_review_popup(db, health, *, force_show=False):
+    """Refresh /tmp/replypilot_review_cards.json and (when force_show=True) ensure the floating
+    high-risk desktop popup is visible & up-to-date (e.g. immediately after composer pre-fill)."""
+    if db.in_transaction or os.environ.get('XINJIAN_NO_POPUP') == '1':
+        return False
+    locked = is_macos_screen_locked()
+    cards = pending_review_cards(db, health)
+    _write_popup_cards_cache(cards, redact_locked=locked)
+    if not force_show or not cards or not POPUP_HELPER.is_file() or locked:
+        return False
+    cleanup_stale_review_popup()
+    try:
+        subprocess.Popen(
+            [str(POPUP_HELPER)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        return True
+    except OSError:
+        return False
+
+
+def _write_popup_cards_cache(cards, *, redact_locked=False):
+    """P1-02 / P1-06: Write active review cards to /tmp (0600, atomic) when pending cards exist;
+    immediately unlink /tmp/replypilot_review_cards.json when 0 cards remain so zero sensitive chat
+    text lingers on disk! Redacts content if screen is locked."""
+    try:
+        if not cards:
+            try:
+                POPUP_CARDS_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        safe_cards = cards
+        if redact_locked:
+            safe_cards = [
+                dict(c, incoming_text='（屏幕已锁定，解锁后查看消息原文）', suggested_reply='（解锁后查看建议回复）', locked_redacted=True)
+                for c in cards
+            ]
+        tmp = POPUP_CARDS_FILE.with_suffix('.tmp')
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps({'ok': True, 'cards': safe_cards, 'updated_at': time.time()}, ensure_ascii=False).encode('utf-8'))
+        finally:
+            os.close(fd)
+        os.replace(str(tmp), str(POPUP_CARDS_FILE))
+    except OSError:
+        pass
+
+
+def _notify_macos_banner(title, body):
+    """Best-effort native macOS Notification Center alert with subtle Glass sound (never blocks)."""
+    try:
+        t = str(title or '信笺助手 · 高风险待确认').replace('\\', '\\\\').replace('"', '\\"').replace('\n', ' ')[:60]
+        b = str(body or '已在钉钉编辑好回复（未发送），请确认后发送。').replace('\\', '\\\\').replace('"', '\\"').replace('\n', ' ')[:120]
+        subprocess.Popen(
+            ['/usr/bin/osascript', '-e', f'display notification "{b}" with title "{t}" sound name "Glass"'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
+        )
+    except OSError:
+        pass
+
+
+def dispatch_new_review_popups(db, health):
+    """P1-02: Launch the non-stealing floating review popup ONCE per newly opened special message.
+    - Respects macOS screen lock (never leaks message body on lock screen!).
+    - Cleans up /tmp/replypilot_review_cards.json immediately when 0 pending cards remain.
+    - Only records review_popup_notified AFTER launch succeeds (zero missed alerts on launch failure).
+    """
+    if db.in_transaction or os.environ.get('XINJIAN_NO_POPUP') == '1':
+        return 0
+    started = float((health or {}).get('started') or 0)
+    locked = is_macos_screen_locked()
+    cards = pending_review_cards(db, health)
+    _write_popup_cards_cache(cards, redact_locked=locked)
+    if not cards or not POPUP_HELPER.is_file() or locked:
+        return 0
+
+    with db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS review_popup_notified("
+            "tail INTEGER PRIMARY KEY, room INTEGER NOT NULL, notified_at REAL NOT NULL)"
+        )
+    notified_set = {int(r[0]) for r in db.execute("SELECT tail FROM review_popup_notified").fetchall()}
+    fresh = [
+        c for c in cards
+        if int(c['tail']) not in notified_set
+        and (started <= 0 or float(c['stamp']) >= started - 120.0)
+    ]
+    if not fresh:
+        return 0
+
+    cleanup_stale_review_popup()
+    try:
+        subprocess.Popen(
+            [str(POPUP_HELPER)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+    except OSError:
+        return 0
+
+    now = time.time()
+    with db:
+        for c in fresh:
+            db.execute(
+                "INSERT OR IGNORE INTO review_popup_notified(tail, room, notified_at) VALUES(?,?,?)",
+                (int(c['tail']), int(c['room']), now),
+            )
+    top = fresh[0]
+    _notify_macos_banner(
+        f"信笺助手 · {top.get('title') or '高风险消息待确认'}",
+        "已在钉钉输入框编辑好回复（未发送），请核对后发送。" if top.get('filled_in_dingtalk') else (top.get('reason_zh') or '有高风险消息需要您确认发送。'),
+    )
+    return len(fresh)
+
+
+def enable_30s_idle_auto_switch(db):
+    """Enable user-approved 30s idle auto-switch (briefly switch to unread authorized DM,
+    read/analyze/reply or popup, then restore origin chat & origin frontmost app)."""
+    import background_ops as bgo
+    auto_sync.save_sync_config(db, {
+        'mode': 'idle_auto_sync',
+        'idle_threshold_sec': 30,
+        'read_state_warning_acked': True,
+        'auto_restore_origin': True,
+        'paused': False,
+    })
+    bgo.update_background_policy(db, {
+        'background_mode': 'foreground_assisted',
+        'idle_threshold_sec': 30,
+        'allow_change_unread': True,
+        'allow_activate_dingtalk': True,
+        'allow_move_mouse': True,
+        'allow_use_clipboard': False,
+    })
+    return {'ok': True, 'idle_threshold_sec': 30, 'mode': 'idle_auto_sync'}
+
+
+def heal_duplicate_pending_and_sync(db, health=None):
+    """Self-heal 100%-duplicate pending rows (where all message_keys already exist in events),
+    clear resolved pending-wait / stale non_chat_page sync_gaps, and re-verify affected open/partial_gap batches."""
+    import sync as sync_mod
+    h = health if isinstance(health, dict) else svc.read_health()
+    cleaned_pending = 0
+    resolved_gaps = 0
+    completed_batches = 0
+    if dm_modes.exists(db, 'pending'):
+        rows = db.execute("SELECT rowid, room, batch FROM pending").fetchall()
+        by_room_keys = {}
+        for rowid, rid, raw in rows:
+            if rid not in by_room_keys:
+                by_room_keys[rid] = {
+                    r[0] for r in db.execute(
+                        "SELECT message_key FROM events WHERE room=? AND coalesce(message_key,'')!=''", (rid,)
+                    ).fetchall()
+                }
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                continue
+            has_ex = any(r and len(r) >= 2 and r[1] == 'time' for r in parsed)
+            msgs = [
+                r for r in parsed
+                if r and len(r) >= 4 and r[1] in ('self', 'other')
+                and not sync_mod.is_time_divider_row(r, has_explicit_time=has_ex)
+                and sync_mod.norm(str(r[3] or ''))
+            ]
+            if msgs and all(r[0] and str(r[0]) in by_room_keys[rid] for r in msgs):
+                with db:
+                    if dm_modes.exists(db, 'pending_meta'):
+                        db.execute(
+                            "UPDATE pending_meta SET status='duplicate', reason='all_message_keys_already_in_events', resolved_at=CURRENT_TIMESTAMP WHERE room=? AND batch=?",
+                            (rid, raw),
+                        )
+                    db.execute("DELETE FROM pending WHERE rowid=?", (rowid,))
+                cleaned_pending += 1
+
+    if dm_modes.exists(db, 'sync_gaps'):
+        pend_tbl = 'pending_work' if dm_modes.exists(db, 'pending_work') else ('pending' if dm_modes.exists(db, 'pending') else None)
+        active_verified_room = h.get('active_room_id') if (h.get('session_verified') and h.get('bottom_evidence_trusted')) else None
+        for gid, rid, reason in db.execute(
+            "SELECT id, room, reason FROM sync_gaps WHERE state!='resolved' AND reason IN ('trusted_anchor_overlap_but_pending_messages_remain','non_chat_page')"
+        ).fetchall():
+            pcnt = db.execute(f"SELECT count(*) FROM {pend_tbl} WHERE room=?", (rid,)).fetchone()[0] if pend_tbl else 0
+            if pcnt == 0 and (reason == 'trusted_anchor_overlap_but_pending_messages_remain' or rid == active_verified_room):
+                with db:
+                    db.execute("UPDATE sync_gaps SET state='resolved', resolved_at=? WHERE id=?", (time.time(), gid))
+                resolved_gaps += 1
+
+    if dm_modes.exists(db, 'session_sync_batches'):
+        pend_tbl = 'pending_work' if dm_modes.exists(db, 'pending_work') else ('pending' if dm_modes.exists(db, 'pending') else None)
+        for bid, rid, tid in db.execute(
+            """SELECT id, room_id, task_id FROM session_sync_batches
+               WHERE room_id IS NOT NULL AND superseded_by_batch_id IS NULL AND coalesce(history_isolated,0)=0
+                 AND batch_state IN ('open','partial_gap')
+                 AND (tail_preview_matched=1 OR gap_reason='no_incoming_other_messages_fetched_yet')"""
+        ).fetchall():
+            pcnt = db.execute(f"SELECT count(*) FROM {pend_tbl} WHERE room=?", (rid,)).fetchone()[0] if pend_tbl else 0
+            if pcnt > 0:
+                continue
+            ev = auto_sync.evaluate_batch_integrity(db, bid, room_id=rid, tail_preview_matched=True)
+            if ev.get('ok') and ev.get('batch_state') == 'completed':
+                if tid and dm_modes.exists(db, 'session_sync_tasks'):
+                    with db:
+                        db.execute(
+                            "UPDATE session_sync_tasks SET task_state='completed_full_body', awaiting_new_event=0, last_processed_at=CURRENT_TIMESTAMP WHERE id=? AND task_state!='completed_full_body'",
+                            (tid,),
+                        )
+                completed_batches += 1
+
+    # Clean up stale sidebar self-reply echoes in multichannel_candidates so they never poison dm.valid() / scoped_reply!
+    cleaned_echo_mc = 0
+    if dm_modes.exists(db, 'multichannel_candidates'):
+        try:
+            echo_rows = db.execute(
+                """SELECT mc.id FROM multichannel_candidates mc
+                   WHERE mc.channel='session_list' AND mc.matched_event_id IS NULL
+                     AND mc.status NOT IN ('MERGED','IGNORED')
+                     AND (
+                       mc.preview_text LIKE '我：%' OR mc.preview_text LIKE '我:%'
+                       OR EXISTS(
+                         SELECT 1 FROM context_events se
+                         WHERE se.room=mc.room_id AND se.direction='self'
+                           AND replace(replace(coalesce(se.body,''),' ',''),char(10),'') != ''
+                           AND replace(replace(coalesce(se.body,''),' ',''),char(10),'') = replace(replace(coalesce(mc.preview_text,''),' ',''),char(10),'')
+                       )
+                     )"""
+            ).fetchall()
+            if echo_rows:
+                with db:
+                    for (mc_id,) in echo_rows:
+                        db.execute(
+                            "UPDATE multichannel_candidates SET status='IGNORED', updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                            (int(mc_id),),
+                        )
+                cleaned_echo_mc = len(echo_rows)
+        except Exception:
+            pass
+
+    return {'cleaned_pending': cleaned_pending, 'resolved_gaps': resolved_gaps, 'completed_batches': completed_batches, 'cleaned_echo_mc': cleaned_echo_mc}
+
+
+def classify_abnormal_drafts(db, *, now_ts=None):
+    """Build 4053 #4: Read-only structured classification of historical abnormal/unsent drafts."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_draft_jobs'").fetchone():
+        return {'ok': True, 'total': 0, 'counts': {}, 'open_reviews': 0}
+    counts = {
+        str(st): int(cnt)
+        for st, cnt in db.execute(
+            "SELECT status, count(*) FROM inbox_draft_jobs GROUP BY status"
+        ).fetchall()
+    }
+    open_reviews = 0
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_review'").fetchone():
+        open_reviews = int(db.execute("SELECT count(*) FROM inbox_review WHERE handled IS NULL").fetchone()[0] or 0)
+    abnormal_keys = (
+        'draft_failed', 'analysis_error', 'keychain_confirmation_required',
+        'interrupted_check_manually', 'stale_or_incomplete', 'expired_superseded',
+        'superseded_by_self', 'manual_review',
+    )
+    return {
+        'ok': True,
+        'total': sum(counts.values()),
+        'abnormal_total': sum(counts.get(k, 0) for k in abnormal_keys),
+        'counts': counts,
+        'open_reviews': open_reviews,
+    }
+
+
+def self_heal_tick(db, health):
+    """Quiet background self-healing run inside background_sync.py."""
+    rep = {}
+    if db.in_transaction:
+        return rep
+    try:
+        healed = heal_duplicate_pending_and_sync(db, health)
+        if any(healed.values()):
+            rep['healed_sync'] = healed
+    except Exception:
+        pass
+    try:
+        archived = auto_sync.reconcile_zero_new_open_batches(db)
+        if archived:
+            rep['reconciled_zero_new'] = len(archived)
+    except Exception:
+        pass
+    try:
+        abn = inbox.reconcile_historical_abnormal_drafts(db)
+        if any(abn.get(k) for k in ('promoted_to_manual_review', 'superseded_by_self', 'expired_superseded', 'failed_latest_review')):
+            rep['reconciled_abnormal_drafts'] = {
+                k: len(abn.get(k) or [])
+                for k in ('promoted_to_manual_review', 'superseded_by_self', 'expired_superseded', 'failed_latest_review')
+            }
+    except Exception:
+        pass
+    try:
+        arch_rev = dm.archive_superseded_reviews(db)
+        if arch_rev:
+            rep['archived_reviews'] = arch_rev
+    except Exception:
+        pass
+    try:
+        popped = dispatch_new_review_popups(db, health)
+        if popped:
+            rep['review_popups_dispatched'] = popped
+    except Exception:
+        pass
+    return rep

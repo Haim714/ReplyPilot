@@ -1,0 +1,25 @@
+# Only source files belong in this repository.
+*
+!*/
+!.gitignore
+!README.md
+!/packaging/*.Info.plist
+!/dingtalk_task/contacts.m
+!/dingtalk_task/v4/*.m
+!/dingtalk_task/v4/*.inc
+!/dingtalk_task/v4/*.py
+!/dingtalk_task/v4/*.command
+!/dingtalk_task/v4/schema.sql
+!/dingtalk_task/v4/开发与验收.md
+!/dingtalk_task/v4/免切换收件方案.md
+**/.*/*
+*.app/
+__pycache__/
+!/README_EN.md
+!/LICENSE
+!/SECURITY.md
+!/CONTRIBUTING.md
+!/PRIVACY.md
+!/CHANGELOG.md
+!/scripts/build.sh
+!/scripts/check.sh
