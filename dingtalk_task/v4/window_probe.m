@@ -81,6 +81,7 @@ typedef struct {
  double bestAreaY;
 } WinInspect;
 
+#import "native_controls.inc"
 static void inspectWindowTree(id node,CGRect wbox,int depth,int *budget,WinInspect *out){
  if(depth>28||!node||--*budget<0)return;
  AXUIElementRef e=(__bridge AXUIElementRef)node;
@@ -204,7 +205,8 @@ int main(int argc,char **argv){@autoreleasepool{
    int cgNum=resolveCGWindowInfo(app.processIdentifier,wb,&onscreen);
    if(wnum<=0&&cgNum>0)wnum=cgNum;
    WinInspect wi={0};int budget=6000;
-   inspectWindowTree(w,wb,0,&budget,&wi);
+   NSDictionary *nt=ntPage(w);
+   if(nt){wi.hasChatArea=1;inspectWindowTree(nt[@"editor"],wb,0,&budget,&wi);}else inspectWindowTree(w,wb,0,&budget,&wi);
    if(onscreen||wi.hasChatArea||wi.foundArea)visibleCount++;
    if(wi.hasChatArea&&wi.foundArea)chatWinCount++;
    BOOL pick=NO;

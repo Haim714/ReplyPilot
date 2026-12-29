@@ -584,15 +584,30 @@ def send_review_reply(db, selection, body, *, adapter=None, now_ts=None):
     )
     final_st = str(ex.get('final_status') or '')
     if ex.get('ok') and final_st in ('CONFIRMED_LOCAL', 'DELIVERED'):
-        # Settle the review group cleanly (never deleting rows!)
+        # Settle the review group cleanly & sync message ledger (never deleting rows!)
         try:
-            desk_rules.handle_review(db, selection)
+            desk_rules.handle_review(
+                db, selection,
+                ledger_state='已人工回复',
+                ledger_reason='sent_by_user_popup',
+                receipt_id=ex.get('receipt_id') or None,
+            )
         except Exception:
+            now_h = time.time()
             with db:
                 db.execute(
                     "UPDATE inbox_review SET handled=? WHERE room=? AND tail=? AND handled IS NULL",
-                    (time.time(), room, int(card['tail'])),
+                    (now_h, room, int(card['tail'])),
                 )
+                try:
+                    import message_ledger as _ml_pop
+                    _ml_pop.mark_review_handled(
+                        db, room, int(card['tail']),
+                        terminal_state='已人工回复', terminal_reason='sent_by_user_popup',
+                        receipt_id=ex.get('receipt_id') or None, now_ts=now_h,
+                    )
+                except Exception:
+                    pass
         if dm_modes.exists(db, 'review_handoffs'):
             try:
                 with db:
@@ -649,7 +664,30 @@ def _terminate_pid_and_wait(pid, *, timeout_sec=0.45):
         except OSError:
             return True
         time.sleep(0.03)
+    try:
+        os.kill(int(pid), 9)
+    except OSError:
+        pass
     return True
+
+
+def _popup_pid_is_onscreen(pid):
+    """Return True if `pid` currently owns a visible onscreen macOS window, False if not,
+    or None if Quartz is unavailable (so isolated tests without Quartz never misfire)."""
+    try:
+        import Quartz  # type: ignore
+        wins = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID)
+        if wins is None:
+            return None
+        target = int(pid)
+        for w in wins:
+            if int(w.get('kCGWindowOwnerPID') or 0) == target:
+                b = w.get('kCGWindowBounds') or {}
+                if float(w.get('kCGWindowAlpha') or 0) > 0 and float(b.get('Width') or 0) >= 200:
+                    return True
+        return False
+    except Exception:
+        return None
 
 
 def _find_running_review_popup_pids():
@@ -673,9 +711,10 @@ def _find_running_review_popup_pids():
         return []
 
 
-def cleanup_stale_review_popup(expected_build=None, *, scan_orphans=True):
-    """P1-02 / Build 4054: Terminate any stale or legacy-orphan review_popup helper so an old process
-    holding the single-instance flock can NEVER silently block new high-risk desktop popups."""
+def cleanup_stale_review_popup(expected_build=None, *, scan_orphans=True, require_onscreen=False):
+    """P1-02 / Build 4054 / Logic 4064: Terminate any stale, legacy-orphan, or stuck-offscreen
+    `review_popup` helper so an invisible/dead process holding the single-instance flock can NEVER
+    silently block new high-risk desktop popups."""
     import build_version as _bv
     want = str(expected_build or _bv.CODE_BUILD_VERSION)
     want_mtime = None
@@ -698,7 +737,12 @@ def cleanup_stale_review_popup(expected_build=None, *, scan_orphans=True):
                 and old_mtime is not None
                 and int(old_mtime) != int(want_mtime)
             )
-            if old_pid > 0 and (old_ver != want or mtime_mismatch):
+            offscreen_stuck = False
+            if require_onscreen and old_pid > 0 and old_ver == want and not mtime_mismatch:
+                vis = _popup_pid_is_onscreen(old_pid)
+                if vis is False:
+                    offscreen_stuck = True
+            if old_pid > 0 and (old_ver != want or mtime_mismatch or offscreen_stuck):
                 if _terminate_pid_and_wait(old_pid):
                     killed_any = True
                 try:
@@ -715,6 +759,12 @@ def cleanup_stale_review_popup(expected_build=None, *, scan_orphans=True):
             if valid_meta_pid is None or pid != valid_meta_pid:
                 if _terminate_pid_and_wait(pid):
                     killed_any = True
+    if valid_meta_pid is not None and require_onscreen and os.environ.get('XINJIAN_NO_POPUP') != '1':
+        try:
+            import signal as _sig
+            os.kill(valid_meta_pid, _sig.SIGUSR1)
+        except OSError:
+            pass
     return killed_any
 
 
@@ -728,7 +778,7 @@ def refresh_review_popup(db, health, *, force_show=False):
     _write_popup_cards_cache(cards, redact_locked=locked)
     if not force_show or not cards or not POPUP_HELPER.is_file() or locked:
         return False
-    cleanup_stale_review_popup()
+    cleanup_stale_review_popup(require_onscreen=True)
     try:
         subprocess.Popen(
             [str(POPUP_HELPER)],
@@ -812,7 +862,7 @@ def dispatch_new_review_popups(db, health):
     if not fresh:
         return 0
 
-    cleanup_stale_review_popup()
+    cleanup_stale_review_popup(require_onscreen=True)
     try:
         subprocess.Popen(
             [str(POPUP_HELPER)],
@@ -923,7 +973,8 @@ def heal_duplicate_pending_and_sync(db, health=None):
             pcnt = db.execute(f"SELECT count(*) FROM {pend_tbl} WHERE room=?", (rid,)).fetchone()[0] if pend_tbl else 0
             if pcnt > 0:
                 continue
-            ev = auto_sync.evaluate_batch_integrity(db, bid, room_id=rid, tail_preview_matched=True)
+            with db:
+                ev = auto_sync.evaluate_batch_integrity(db, bid, room_id=rid, tail_preview_matched=True)
             if ev.get('ok') and ev.get('batch_state') == 'completed':
                 if tid and dm_modes.exists(db, 'session_sync_tasks'):
                     with db:
@@ -992,23 +1043,403 @@ def classify_abnormal_drafts(db, *, now_ts=None):
     }
 
 
+def recent_round_diagnostics(db, health=None, *, limit=20):
+    """P1-04: Strictly desensitized per-round processing trace built solely from real DB records
+    & receipts (ZERO raw chat bodies, ZERO real contact names, ZERO API keys)."""
+    h = dict(health) if isinstance(health, dict) else svc.read_health()
+    lim = max(1, min(int(limit or 20), 50))
+    if not dm_modes.exists(db, 'events'):
+        return []
+    has_niq = dm_modes.exists(db, 'native_ingest_queue')
+    has_jobs = dm_modes.exists(db, 'inbox_draft_jobs')
+    has_dec = dm_modes.exists(db, 'message_decisions')
+    has_drafts = dm_modes.exists(db, 'ai_reply_drafts')
+    has_cost = dm_modes.exists(db, 'ai_cost_usage')
+    has_claims = dm_modes.exists(db, 'ack_claims')
+    has_receipts = dm_modes.exists(db, 'real_send_receipts')
+    has_rev = dm_modes.exists(db, 'inbox_review')
+    has_led = dm_modes.exists(db, 'message_processing_ledger')
+
+    ev_rows = db.execute(
+        """SELECT e.id, e.room, e.position, e.author, length(coalesce(e.body,'')), e.captured_at, e.source, e.message_key
+           FROM context_events e
+           WHERE e.direction='other' AND e.position IS NOT NULL
+           ORDER BY e.id DESC LIMIT ?""",
+        (lim,),
+    ).fetchall()
+    out = []
+    for eid, rid, pos, author_id, body_len, cap_at, src, mkey in ev_rows:
+        eid, rid = int(eid), int(rid)
+        niq = None
+        if has_niq:
+            niq = db.execute(
+                "SELECT source_kind, status, reason, job_tail FROM native_ingest_queue WHERE event_id=?",
+                (eid,),
+            ).fetchone()
+        job = None
+        if has_jobs:
+            job = db.execute(
+                "SELECT tail, status, decision_id, draft_id, event_ids, created FROM inbox_draft_jobs WHERE room=? AND (tail=? OR event_ids LIKE ?) ORDER BY tail DESC LIMIT 1",
+                (rid, eid, f'%{eid}%'),
+            ).fetchone()
+            if job:
+                try:
+                    jids = [int(x) for x in json.loads(job[4] or '[]')]
+                    if eid not in jids and int(job[0]) != eid:
+                        job = None
+                except Exception:
+                    if int(job[0]) != eid:
+                        job = None
+        jtail = int(job[0]) if job else eid
+        dec = None
+        if has_dec and job and job[2]:
+            dec = db.execute(
+                "SELECT id, decision_status, risk_level, auto_reply_candidate, require_manual_review, validity_state FROM message_decisions WHERE id=?",
+                (int(job[2]),),
+            ).fetchone()
+        draft = None
+        cost = None
+        if has_drafts and job and job[3]:
+            draft = db.execute(
+                "SELECT id, validity_state, risk_level, risk_codes_json, model_name, request_key, length(coalesce(original_text,'')) FROM ai_reply_drafts WHERE id=?",
+                (str(job[3]),),
+            ).fetchone()
+            if draft and draft[5] and has_cost:
+                cost = db.execute(
+                    "SELECT status, error_code, total_tokens FROM ai_cost_usage WHERE request_key=? ORDER BY id DESC LIMIT 1",
+                    (str(draft[5]),),
+                ).fetchone()
+        claim = None
+        receipt = None
+        if has_claims:
+            claim = db.execute("SELECT task, outcome, created FROM ack_claims WHERE tail=?", (jtail,)).fetchone()
+        if has_receipts and claim:
+            receipt = db.execute(
+                "SELECT id, receipt_id, final_status, anomaly_reason, self_event_id, submitted_at_ts, needs_manual_check, platform_message_key FROM real_send_receipts WHERE task_id=? AND is_simulated=0 ORDER BY id DESC LIMIT 1",
+                (str(claim[0]),),
+            ).fetchone()
+        rev = None
+        if has_rev:
+            rev = db.execute("SELECT reason, opened, handled FROM inbox_review WHERE room=? AND tail=?", (rid, jtail)).fetchone()
+        led = None
+        if has_led:
+            led = db.execute("SELECT terminal_state, terminal_reason FROM message_processing_ledger WHERE room_id=? AND tail_event_id=?", (rid, jtail)).fetchone()
+
+        # Self-echo confirmation proof (unified official + local AX echo)
+        self_echo_confirmed = False
+        self_echo_mode = 'none'
+        if receipt and receipt[4]:
+            try:
+                import conversation_guard as _cg
+                ev_chk = _cg.verify_confirmed_receipt_echo(
+                    db, room_id=rid, self_event_id=int(receipt[4]), receipt_id=int(receipt[0]),
+                )
+                self_echo_confirmed = bool(ev_chk.get('ok'))
+                self_echo_mode = str(ev_chk.get('mode') or 'none')
+            except Exception:
+                self_echo_confirmed = bool(receipt[2] in ('CONFIRMED_LOCAL', 'DELIVERED') and receipt[4])
+                self_echo_mode = 'receipt_only'
+
+        # Contact & account verification snapshot
+        person_id = None
+        contact_verified = False
+        try:
+            prow = db.execute(
+                "SELECT person, sender_type, auto_link_blocked FROM identities WHERE room=? AND id=?",
+                (rid, author_id),
+            ).fetchone()
+            if prow and prow[0]:
+                person_id = int(prow[0])
+                contact_verified = bool(dm_modes.verified(db, rid, person_id, int(author_id)))
+        except Exception:
+            pass
+
+        send_status = str(receipt[2]) if receipt else (str(claim[1]) if claim else 'not_dispatched')
+        send_failure = str(receipt[3] or '') if receipt else ''
+        wait_or_block_reason = ''
+        if receipt and receipt[2] in ('CANCELLED', 'BLOCKED', 'OUTCOME_UNKNOWN', 'MANUAL_ACTION_REQUIRED'):
+            wait_or_block_reason = send_failure or str(receipt[2])
+        elif rev and rev[2] is None:
+            wait_or_block_reason = f'manual_review:{rev[0]}'
+        elif job and job[1] not in ('draft_ready', 'auto_replied'):
+            wait_or_block_reason = str(job[1])
+        elif not job:
+            wait_or_block_reason = (f'ingest:{niq[1]}:{niq[2]}' if niq else 'no_analysis_task')
+
+        needs_user_action = bool(
+            (rev is not None and rev[2] is None)
+            or (receipt is not None and (receipt[6] or receipt[2] in ('OUTCOME_UNKNOWN', 'MANUAL_ACTION_REQUIRED')))
+            or (led is not None and led[0] in ('待人工审核', '发送结果不确定'))
+        )
+
+        out.append({
+            'event_id': eid,
+            'room_id': rid,
+            'person_id': person_id,
+            'position': int(pos),
+            'received_at': str(cap_at or ''),
+            'body_saved': bool(body_len and int(body_len) > 0),
+            'body_length': int(body_len or 0),
+            'source': str(src or ''),
+            'message_key_kind': ('local_ax' if str(mkey or '').startswith('local-ax:') else ('platform' if mkey else 'none')),
+            'identity_auth': {
+                'contact_verified': contact_verified,
+                'live_account_verified': bool(h.get('live_account_verified')),
+                'account_evidence_source': str(h.get('account_evidence_source') or ''),
+            },
+            'ingest_queue': ({'source_kind': niq[0], 'status': niq[1], 'reason': niq[2], 'job_tail': niq[3]} if niq else None),
+            'analysis_task_created': bool(job is not None),
+            'job_tail': jtail if job else None,
+            'job_status': str(job[1]) if job else 'none',
+            'gpt_status': (str(cost[0]) if cost else ('ok' if draft else ('not_called' if not job else str(job[1])))),
+            'gpt_error_code': (str(cost[1] or '') if cost else ''),
+            'gpt_total_tokens': (int(cost[2]) if (cost and cost[2] is not None) else None),
+            'draft_status': (str(draft[1]) if draft else 'none'),
+            'draft_id': (str(draft[0]) if draft else None),
+            'draft_length': (int(draft[6] or 0) if draft else 0),
+            'risk_result': {
+                'decision_risk_level': str(dec[2]) if dec else '',
+                'auto_reply_candidate': bool(dec[3]) if dec else False,
+                'require_manual_review': bool(dec[4]) if dec else False,
+                'draft_risk_level': str(draft[2]) if draft else '',
+            },
+            'wait_or_block_reason': wait_or_block_reason,
+            'send_status': send_status,
+            'send_failure_reason': send_failure,
+            'receipt_id': (str(receipt[1]) if receipt else ''),
+            'self_echo_confirmed': self_echo_confirmed,
+            'self_echo_mode': self_echo_mode,
+            'self_event_id': (int(receipt[4]) if (receipt and receipt[4]) else None),
+            'ledger_state': (str(led[0]) if led else ''),
+            'ledger_reason': (str(led[1]) if led else ''),
+            'needs_user_action': needs_user_action,
+        })
+    return out
+
+
+def export_desensitized_diagnostics(db, health=None, *, write_file=True, output_dir=None):
+    """Phase 6 P1-05 / Build 4055: Export a 100% desensitized operational health snapshot
+    (ZERO chat bodies, ZERO contact names/phones/emails, ZERO API keys)."""
+    import ai_assistant as ai
+    import config
+    import db_resilience as dbr
+    import deploy_formal_app as dfa
+
+    h = dict(health) if isinstance(health, dict) else svc.read_health()
+    summary = autopilot_summary(db, h)
+    ver = dfa.collect_version_details(h)
+    dbp = Path(config.db_path())
+    vol = dbr.check_storage_volume(dbp)
+    wal_p = Path(str(dbp) + '-wal')
+    bdir = dbp.parent.parent / '备份' / 'auto_online'
+    baks = sorted(bdir.glob('auto_backup_*.sqlite3'), key=lambda x: x.stat().st_mtime, reverse=True) if bdir.is_dir() else []
+    orphan_sidecars = len(list(bdir.glob('.tmp_backup_*.sqlite3*'))) if bdir.is_dir() else 0
+
+    real_send_counts = {}
+    if dm_modes.exists(db, 'real_send_receipts'):
+        for st_val, cnt in db.execute(
+            "SELECT final_status, count(*) FROM real_send_receipts WHERE is_simulated=0 GROUP BY final_status"
+        ).fetchall():
+            real_send_counts[str(st_val or 'unknown')] = int(cnt)
+
+    restore_stats = {'total_attempts': 0, 'restore_verified': 0, 'frontmost_restored': 0}
+    if dm_modes.exists(db, 'session_sync_attempts'):
+        r_st = db.execute(
+            "SELECT count(*), sum(case when restore_verified=1 then 1 else 0 end), "
+            "sum(case when frontmost_restored=1 then 1 else 0 end) FROM session_sync_attempts"
+        ).fetchone()
+        if r_st:
+            restore_stats = {
+                'total_attempts': int(r_st[0] or 0),
+                'restore_verified': int(r_st[1] or 0),
+                'frontmost_restored': int(r_st[2] or 0),
+            }
+
+    parse_diag = {}
+    if dm_modes.exists(db, 'ai_model_parse_diagnostics'):
+        for cat, cnt in db.execute(
+            "SELECT category, count(*) FROM ai_model_parse_diagnostics GROUP BY category"
+        ).fetchall():
+            parse_diag[str(cat or 'unknown')] = int(cnt)
+
+    try:
+        cost_sum = ai.get_cost_summary(db)
+    except Exception:
+        cost_sum = {}
+
+    now_ts = time.time()
+    report = {
+        'ok': True,
+        'schema': 'xinjian_desensitized_diagnostics_v1',
+        'generated_at': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now_ts)),
+        'desensitized': True,
+        'version': {
+            'product_version': ver.get('product_version', '4.0'),
+            'code_build': ver.get('code_build_version', ''),
+            'workbench_build': ver.get('workbench_running_build', ''),
+            'worker_build': ver.get('worker_running_build', ''),
+            'disk_build': ver.get('disk_installed_build', ''),
+            'all_consistent': bool(ver.get('all_consistent')),
+            'needs_restart': bool(ver.get('needs_restart')),
+        },
+        'runtime': {
+            'listener_ok': bool(summary.get('listener_ok')),
+            'worker_pid': h.get('pid'),
+            'host_pid': h.get('host_pid'),
+            'state': str(h.get('state') or ''),
+            'window_mode_7': str(h.get('window_mode_7') or ''),
+            'session_verified': bool(h.get('session_verified')),
+            'live_account_verified': bool(h.get('live_account_verified')),
+            'network_reachable': h.get('network_reachable'),
+            'paused': bool(summary.get('paused')),
+            'emergency_stop': bool(summary.get('emergency_stop')),
+            'uptime_seconds': round(now_ts - float(h.get('started') or now_ts), 1) if h.get('started') else 0.0,
+        },
+        'gpt_service': {
+            'ready': bool(summary.get('gpt_ready')),
+            'ai_service_state': summary.get('ai_service_state', ''),
+            'draft_access': str(h.get('draft_access') or ''),
+            'persistent_acl_verified': (h.get('draft_access_detail') or {}).get('persistent_acl_verified'),
+            'retry_count': int((h.get('draft_access_detail') or {}).get('retry_count') or 0),
+            'parse_diagnostics': parse_diag,
+        },
+        'storage_and_db': {
+            'volume_mounted': bool(vol.get('volume_mounted')),
+            'free_gb': vol.get('free_gb', 0.0),
+            'low_space': bool(vol.get('low_space')),
+            'db_size_mb': round(dbp.stat().st_size / (1024 * 1024), 2) if dbp.is_file() else 0.0,
+            'wal_size_kb': round(wal_p.stat().st_size / 1024.0, 1) if wal_p.is_file() else 0.0,
+            'online_backup_count': len(baks),
+            'latest_backup_name': baks[0].name if baks else '',
+            'orphan_backup_sidecars': orphan_sidecars,
+            'last_wal_checkpoint': h.get('last_wal_checkpoint'),
+        },
+        'authorization': {
+            'configured_auto': int(summary.get('configured_auto_count') or 0),
+            'authorized_auto': int(summary.get('authorized_auto_count') or 0),
+            'actual_auto': int(summary.get('actual_auto_count') or 0),
+            'auth_errors': int(summary.get('auth_error_contacts') or 0),
+            'sync_errors': int(summary.get('sync_error_rooms') or 0),
+            'pending_reviews': int(summary.get('pending_review_count') or 0),
+        },
+        'today': summary.get('today') or {},
+        'cost': {
+            'daily_cost_display': cost_sum.get('daily_cost_display', '¥0.0000'),
+            'daily_budget_cny': cost_sum.get('daily_budget_cny', 0.0),
+            'budget_exceeded': bool(cost_sum.get('budget_exceeded', False)),
+        },
+        'real_send_history': real_send_counts,
+        'cross_room_restore_stats': restore_stats,
+        'abnormal_drafts': classify_abnormal_drafts(db),
+        'recent_rounds': recent_round_diagnostics(db, h, limit=20),
+    }
+
+    report_path = ''
+    file_written = False
+    write_error = ''
+    if write_file:
+        tmp_fp = None
+        target_fp = None
+        try:
+            out_d = Path(output_dir) if output_dir else (dbp.parent.parent / '备份' / 'diagnostics')
+            out_d.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime('%Y%m%d_%H%M%S', time.localtime(now_ts))
+            fp = out_d / f'diag_{stamp}.json'
+            tmp_fp = out_d / f'.tmp_diag_{stamp}_{os.getpid()}.json'
+            payload_bytes = json.dumps(report, ensure_ascii=False, indent=2).encode('utf-8')
+            fd = os.open(str(tmp_fp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                written = 0
+                while written < len(payload_bytes):
+                    chunk = os.write(fd, payload_bytes[written:])
+                    if chunk <= 0:
+                        raise OSError('diagnostic_short_write')
+                    written += chunk
+                if written != len(payload_bytes):
+                    raise OSError('diagnostic_incomplete_write')
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            if not tmp_fp.is_file() or tmp_fp.stat().st_size != len(payload_bytes):
+                raise OSError('diagnostic_file_size_mismatch')
+            with tmp_fp.open('rb') as check_fp:
+                check_bytes = check_fp.read()
+            if len(check_bytes) != len(payload_bytes):
+                raise OSError('diagnostic_readback_short')
+            json.loads(check_bytes.decode('utf-8'))
+            os.replace(str(tmp_fp), str(fp))
+            target_fp = fp
+            report_path = str(fp)
+            if not fp.is_file() or fp.stat().st_size != len(payload_bytes):
+                raise OSError('diagnostic_target_size_mismatch')
+            file_written = True
+            # Keep only latest 10 diagnostic files
+            old_diags = sorted(out_d.glob('diag_*.json'), key=lambda x: x.stat().st_mtime, reverse=True)
+            for od in old_diags[10:]:
+                try:
+                    od.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except (OSError, ValueError) as exc:
+            report_path = ''
+            file_written = False
+            write_error = f'{type(exc).__name__}: {getattr(exc, "strerror", None) or str(exc)}'
+            if tmp_fp is not None:
+                try:
+                    tmp_fp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if target_fp is not None:
+                try:
+                    target_fp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    report['file_written'] = file_written
+    report['report_path'] = report_path
+    if write_file and not file_written:
+        report['ok'] = False
+        report['write_error'] = write_error or 'write_failed'
+        report['message'] = f'导出脱敏诊断报告失败（{report["write_error"]}），未写入文件'
+    else:
+        report['ok'] = True
+        report['message'] = (
+            f"已导出脱敏诊断报告：{report_path}" if report_path else '已生成脱敏诊断报告（仅内存返回）'
+        )
+    return report
+
+
 def self_heal_tick(db, health):
-    """Quiet background self-healing run inside background_sync.py."""
+    """Quiet background self-healing run inside background_sync.py.
+    P0-01: Every sub-step is isolated and NEVER leaks an uncommitted SQLite transaction
+    that would starve `scoped_reply.tick()`."""
     rep = {}
     if db.in_transaction:
         return rep
+
+    def _ensure_clean_tx(tag):
+        if db.in_transaction:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            rep[f'tx_leak_recovered_{tag}'] = True
+
     try:
         healed = heal_duplicate_pending_and_sync(db, health)
         if any(healed.values()):
             rep['healed_sync'] = healed
     except Exception:
         pass
+    finally:
+        _ensure_clean_tx('heal_sync')
     try:
         archived = auto_sync.reconcile_zero_new_open_batches(db)
         if archived:
             rep['reconciled_zero_new'] = len(archived)
     except Exception:
         pass
+    finally:
+        _ensure_clean_tx('zero_new')
     try:
         abn = inbox.reconcile_historical_abnormal_drafts(db)
         if any(abn.get(k) for k in ('promoted_to_manual_review', 'superseded_by_self', 'expired_superseded', 'failed_latest_review')):
@@ -1018,16 +1449,57 @@ def self_heal_tick(db, health):
             }
     except Exception:
         pass
+    finally:
+        _ensure_clean_tx('abnormal_drafts')
     try:
         arch_rev = dm.archive_superseded_reviews(db)
         if arch_rev:
             rep['archived_reviews'] = arch_rev
     except Exception:
         pass
+    finally:
+        _ensure_clean_tx('archive_reviews')
+    try:
+        import message_ledger as _ml_heal
+        rec_led = _ml_heal.reconcile_review_ledger_consistency(db)
+        if rec_led.get('fixed_closed') or rec_led.get('fixed_open') or rec_led.get('fixed_orphaned'):
+            rep['reconciled_review_ledger'] = rec_led
+    except Exception:
+        pass
+    finally:
+        _ensure_clean_tx('review_ledger')
     try:
         popped = dispatch_new_review_popups(db, health)
         if popped:
             rep['review_popups_dispatched'] = popped
     except Exception:
         pass
+    finally:
+        _ensure_clean_tx('review_popups')
+    try:
+        import history_governance as _hg
+        last_gov = 0.0
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_state'").fetchone():
+            _row = db.execute("SELECT value FROM sync_state WHERE key='last_history_governance_at'").fetchone()
+            if _row and _row[0]:
+                try:
+                    last_gov = float(_row[0])
+                except (ValueError, TypeError):
+                    last_gov = 0.0
+        if time.time() - last_gov >= 3600.0:
+            gov = _hg.run_history_governance(db)
+            with db:
+                db.execute("INSERT OR REPLACE INTO sync_state(key,value) VALUES('last_history_governance_at',?)",
+                           (str(time.time()),))
+            rep['history_governance'] = {
+                'waiting_tasks': gov['waiting_tasks']['total'],
+                'pending_batches': gov['pending_backlog']['total_batches'],
+                'pending_rows': gov['pending_backlog']['total_rows'],
+                'gaps_resolved': len(gov['sync_gaps']['resolved']),
+                'review_ledger_backfilled': gov['review_ledger']['inserted'],
+            }
+    except Exception:
+        pass
+    finally:
+        _ensure_clean_tx('history_gov')
     return rep

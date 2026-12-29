@@ -26,6 +26,7 @@ STATUS_TO_TERMINAL = {
     'no_draft_needed': '无需回复',
     'listen_only': '无需回复',
     'merged_into_next': '已合并处理',
+    'superseded_by_new_message': '已合并处理',
     'manual_review': '待人工审核',
     'interrupted_check_manually': '待人工审核',
     'draft_ready': '待人工审核',
@@ -34,11 +35,19 @@ STATUS_TO_TERMINAL = {
     'waiting_batch': '待补充正文',
     'pending_analysis': '待补充正文',
     'generating': '待补充正文',
+    'turn_busy': '待补充正文',
     'keychain_confirmation_required': '等待系统恢复',
     'awaiting_cloud_consent': '等待系统恢复',
     'draft_failed': '处理失败',
     'analysis_error': '处理失败',
+    'send_blocked': '处理失败',
+    'turn_invalid': '处理失败',
     'send_uncertain': '发送结果不确定',
+    'turn_unconfirmed': '发送结果不确定',
+    'send_cancelled': '已取消',
+    'turn_duplicate': '已取消',
+    'turn_loop': '已取消',
+    'turn_limit': '已取消',
     'contact_disabled': '已取消',
     'stale_or_incomplete': '已取消',
     'draft_stale': '已取消',
@@ -47,6 +56,10 @@ STATUS_TO_TERMINAL = {
     'expired_superseded': '已取消',
     'turn_prior_review': '待人工审核',
 }
+
+# P0-03: Authoritative terminal-state precedence so recovery/expiry jobs NEVER reopen or
+# downgrade an already-confirmed send, stopped send, or uncertain send into `待人工审核`.
+_LOCKED_TERMINAL_STATES = frozenset({'已自动回复', '已人工回复', '发送结果不确定'})
 
 
 def install_ledger(db):
@@ -125,6 +138,22 @@ def upsert_ledger_entry(
     if int(tail_event_id) not in ids:
         ids.append(int(tail_event_id))
     term = _normalize_terminal(terminal_state)
+    # P0-03: Never allow a weaker/stale transition to overwrite a locked final outcome
+    # (`已自动回复` / `已人工回复` / `发送结果不确定`) unless explicitly escalating to a locked outcome.
+    existing = db.execute(
+        "SELECT terminal_state, receipt_id FROM message_processing_ledger WHERE tail_event_id=?",
+        (int(tail_event_id),),
+    ).fetchone()
+    if existing and existing[0] in _LOCKED_TERMINAL_STATES:
+        cur_term = str(existing[0])
+        # Allow `已人工回复` / `已自动回复` / `发送结果不确定` to keep their locked state;
+        # never downgrade `已自动回复` or `发送结果不确定` back to `待人工审核` / `已取消` / `处理失败`.
+        if cur_term == '已自动回复' and term != '已自动回复':
+            return cur_term
+        if cur_term == '发送结果不确定' and term not in ('已自动回复', '已人工回复', '发送结果不确定'):
+            return cur_term
+        if cur_term == '已人工回复' and term not in ('已自动回复', '已人工回复'):
+            return cur_term
     params = (
         str(platform or 'dingtalk'),
         str(account_id or 'default'),
@@ -241,6 +270,53 @@ def sync_from_inbox_job(db, tail_event_id, status, *, reason='', decision_id=Non
     )
 
 
+def record_stopped_send(db, tail, receipt_id, *, repair_review=False):
+    """Close an unsubmitted attempt atomically; never reopen or resend it."""
+    if not db.in_transaction:
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            return record_stopped_send(db,tail,receipt_id,repair_review=repair_review)
+    rows = db.execute('''SELECT r.room_id,r.final_status,r.anomaly_reason,j.status FROM real_send_receipts r
+        JOIN ack_claims a ON a.task=r.task_id AND a.outcome=r.final_status
+        JOIN inbox_draft_jobs j ON j.tail=a.tail AND j.room=r.room_id
+        WHERE r.receipt_id=? AND a.tail=? AND r.is_simulated=0 AND r.reply_kind='scoped_ack'
+        AND r.final_status IN ('CANCELLED','BLOCKED') AND r.submitted_at_ts IS NULL
+        AND r.self_event_id IS NULL AND r.needs_manual_check=0
+        AND json(j.event_ids)=json(r.trigger_event_ids_json)
+        AND json_extract(j.event_ids,'$[#-1]')=j.tail''',(receipt_id,tail)).fetchall()
+    if len(rows)!=1:return 0
+    room,outcome,reason,job=rows[0]
+    if job!='draft_ready' and not (repair_review and job=='manual_review'):return 0
+    review=db.execute('SELECT reason,handled FROM inbox_review WHERE tail=? AND room=?',(tail,room)).fetchone()
+    if job=='manual_review':
+        if not review or tuple(review)!=('review_draft',None):return 0
+        if db.execute('SELECT 1 FROM review_handoffs WHERE tail=?',(tail,)).fetchone():return 0
+    elif review:return 0
+    status,state=('send_cancelled','已取消') if outcome=='CANCELLED' else ('send_blocked','处理失败')
+    now=time.time()
+    db.execute('SAVEPOINT stopped_receipt')
+    try:
+        n=db.execute('''UPDATE message_processing_ledger SET terminal_state=?,terminal_reason=?,receipt_id=?,updated_at=?
+            WHERE room_id=? AND tail_event_id=? AND terminal_state IN ('待人工审核','待补充正文','已取消','处理失败')
+            AND terminal_reason IN ('draft_ready','review_draft','orphaned_job_no_review_card',?)
+            AND coalesce(receipt_id,'') IN ('',?)''',
+            (state,reason or outcome,receipt_id,now,room,tail,reason or outcome,receipt_id)).rowcount
+        if n!=1:
+            db.execute('ROLLBACK TO stopped_receipt')
+            return 0
+        if db.execute('UPDATE inbox_draft_jobs SET status=? WHERE tail=? AND room=? AND status=?',
+                      (status,tail,room,job)).rowcount!=1:raise sqlite3.IntegrityError('job_changed')
+        if review:
+            if db.execute("UPDATE inbox_review SET handled=? WHERE tail=? AND room=? AND reason='review_draft' AND handled IS NULL",
+                          (now,tail,room)).rowcount!=1:raise sqlite3.IntegrityError('review_changed')
+        return 1
+    except Exception:
+        db.execute('ROLLBACK TO stopped_receipt')
+        raise
+    finally:
+        db.execute('RELEASE stopped_receipt')
+
+
 def mark_room_manual_replied(db, room_id, *, tail_event_id=None, before_event_id=None, now_ts=None):
     """When the user replies manually in DingTalk, automatically close open pending/failed/recovery
     ledger entries for this room as `已人工回复` (zero stale backlog!).
@@ -264,6 +340,157 @@ def mark_room_manual_replied(db, room_id, *, tail_event_id=None, before_event_id
         return db.execute(sql, tuple(args)).rowcount
     with db:
         return db.execute(sql, tuple(args)).rowcount
+
+
+def mark_review_handled(
+    db,
+    room_id,
+    tail_event_id,
+    *,
+    terminal_state='已取消',
+    terminal_reason='user_marked_handled',
+    receipt_id=None,
+    now_ts=None,
+):
+    """Build 4056 #2: Synchronize `message_processing_ledger` whenever an `inbox_review` row is closed
+    (user dismiss/handle, popup confirmed send, verified human self-reply, or expired unsent hold)."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='message_processing_ledger'").fetchone():
+        return 0
+    ts = float(now_ts if now_ts is not None else time.time())
+    norm_state = _normalize_terminal(terminal_state)
+    open_states = ('待人工审核', '待补充正文', '等待系统恢复', '处理失败', '发送结果不确定')
+    marks = ','.join('?' for _ in open_states)
+    sql = f"""UPDATE message_processing_ledger
+        SET terminal_state=?, terminal_reason=?, receipt_id=coalesce(?, receipt_id), updated_at=?
+        WHERE room_id=? AND tail_event_id=? AND terminal_state IN ({marks})"""
+    args = (norm_state, str(terminal_reason or ''), receipt_id, ts, int(room_id), int(tail_event_id), *open_states)
+    if db.in_transaction:
+        return db.execute(sql, args).rowcount
+    with db:
+        return db.execute(sql, args).rowcount
+
+
+def reconcile_review_ledger_consistency(db, *, now_ts=None):
+    """Build 4056 #2: Reconcile any drift between `inbox_review` and `message_processing_ledger`
+    (non-destructive; never deletes rows; accurately reflects manual-reply vs user-dismiss vs expired)."""
+    if db.in_transaction:
+        return {'ok': False, 'reason': 'in_transaction', 'fixed_closed': 0, 'fixed_open': 0}
+    if not (
+        db.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_review'").fetchone()
+        and db.execute("SELECT 1 FROM sqlite_master WHERE name='message_processing_ledger'").fetchone()
+    ):
+        return {'ok': True, 'fixed_closed': 0, 'fixed_open': 0}
+    ts = float(now_ts if now_ts is not None else time.time())
+    has_handoffs = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='review_handoffs'").fetchone())
+    # 0) P0-03: Reconcile authoritative real_send_receipts / ack_claims / turn_unconfirmed first so
+    #    confirmed sends, stopped sends, and uncertain outcomes are NEVER misclassified as orphaned reviews.
+    fixed_receipt_sync = 0
+    has_jobs = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_draft_jobs'").fetchone())
+    has_claims = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='ack_claims'").fetchone())
+    has_receipts = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='real_send_receipts'").fetchone())
+    if has_jobs and has_claims and has_receipts:
+        rec_rows = db.execute(
+            """SELECT l.tail_event_id, l.room_id, r.receipt_id, r.final_status, r.anomaly_reason, r.submitted_at_ts, j.status
+               FROM message_processing_ledger l
+               JOIN ack_claims a ON a.tail=l.tail_event_id
+               JOIN real_send_receipts r ON r.task_id=a.task AND r.room_id=l.room_id AND r.is_simulated=0
+               JOIN inbox_draft_jobs j ON j.tail=l.tail_event_id AND j.room=l.room_id
+               WHERE l.terminal_state NOT IN ('已自动回复')"""
+        ).fetchall()
+        for tail, room, rid_str, fst, freason, sub_ts, jst in rec_rows:
+            if fst in ('CONFIRMED_LOCAL', 'DELIVERED') and sub_ts is not None:
+                with db:
+                    fixed_receipt_sync += db.execute(
+                        "UPDATE message_processing_ledger SET terminal_state='已自动回复', terminal_reason=?, receipt_id=?, updated_at=? "
+                        "WHERE room_id=? AND tail_event_id=? AND terminal_state!='已自动回复'",
+                        (fst, str(rid_str or ''), ts, int(room), int(tail)),
+                    ).rowcount
+            elif fst in ('OUTCOME_UNKNOWN', 'MANUAL_ACTION_REQUIRED'):
+                with db:
+                    fixed_receipt_sync += db.execute(
+                        "UPDATE message_processing_ledger SET terminal_state='发送结果不确定', terminal_reason=?, receipt_id=?, updated_at=? "
+                        "WHERE room_id=? AND tail_event_id=? AND terminal_state NOT IN ('已自动回复','发送结果不确定')",
+                        (str(freason or fst), str(rid_str or ''), ts, int(room), int(tail)),
+                    ).rowcount
+            elif fst in ('CANCELLED', 'BLOCKED') and sub_ts is None and jst == 'draft_ready':
+                try:
+                    fixed_receipt_sync += record_stopped_send(db, int(tail), str(rid_str or ''))
+                except Exception:
+                    pass
+    if has_jobs:
+        # Align `turn_unconfirmed` jobs whose ledger fell through to `待人工审核` -> `发送结果不确定`
+        tu_rows = db.execute(
+            """SELECT l.tail_event_id, l.room_id FROM message_processing_ledger l
+               JOIN inbox_draft_jobs j ON j.tail=l.tail_event_id AND j.room=l.room_id
+               WHERE j.status='turn_unconfirmed' AND l.terminal_state='待人工审核'"""
+        ).fetchall()
+        if tu_rows:
+            with db:
+                for tail, room in tu_rows:
+                    fixed_receipt_sync += db.execute(
+                        "UPDATE message_processing_ledger SET terminal_state='发送结果不确定', terminal_reason='turn_unconfirmed', updated_at=? "
+                        "WHERE room_id=? AND tail_event_id=? AND terminal_state='待人工审核'",
+                        (ts, int(room), int(tail)),
+                    ).rowcount
+
+    # 1) Reviews already closed (`inbox_review.handled IS NOT NULL`) whose ledger is still stuck in `待人工审核`
+    stale_closed = db.execute(
+        """SELECT v.tail, v.room, v.reason, v.handled
+           FROM inbox_review v
+           JOIN message_processing_ledger l ON l.tail_event_id=v.tail AND l.room_id=v.room
+           WHERE v.handled IS NOT NULL AND l.terminal_state='待人工审核'"""
+    ).fetchall()
+    fixed_closed = 0
+    if stale_closed:
+        with db:
+            for tail, room, rev_reason, handled_ts in stale_closed:
+                t_state = '已取消'
+                t_reason = 'user_marked_handled'
+                if str(rev_reason or '') == 'expired_unsent':
+                    t_state, t_reason = '已取消', 'expired_unsent'
+                elif has_handoffs:
+                    hrow = db.execute("SELECT state FROM review_handoffs WHERE tail=? AND room=?", (tail, room)).fetchone()
+                    hst = str(hrow[0] or '') if hrow else ''
+                    if hst == 'sent_by_user_popup':
+                        t_state, t_reason = '已人工回复', 'sent_by_user_popup'
+                    elif hst == 'self_reply_seen':
+                        t_state, t_reason = '已人工回复', 'user_replied_in_dingtalk'
+                fixed_closed += mark_review_handled(
+                    db, room, tail, terminal_state=t_state, terminal_reason=t_reason,
+                    now_ts=float(handled_ts or ts),
+                )
+    # 2) P1-01 (逻辑增量 4063) + P0-03 guard: Eliminate unactionable zombie `待人工审核` rows in ledger
+    #    that have NO corresponding `inbox_review` row — STRICTLY excluding active fresh `draft_ready` /
+    #    `pending_analysis` / `generating` / `waiting_batch` jobs waiting to be dispatched!
+    orphaned_open = db.execute(
+        """SELECT l.tail_event_id, l.room_id
+           FROM message_processing_ledger l
+           LEFT JOIN inbox_review v ON v.tail=l.tail_event_id AND v.room=l.room_id
+           WHERE l.terminal_state='待人工审核' AND v.tail IS NULL"""
+    ).fetchall()
+    fixed_orphaned = 0
+    if orphaned_open:
+        to_close = []
+        for tail, room in orphaned_open:
+            if has_jobs:
+                jrow = db.execute(
+                    "SELECT status, created FROM inbox_draft_jobs WHERE tail=? AND room=?",
+                    (int(tail), int(room)),
+                ).fetchone()
+                if jrow:
+                    jst, jcrt = str(jrow[0] or ''), float(jrow[1] or 0.0)
+                    # NEVER prematurely cancel an active fresh in-pipeline draft waiting for send!
+                    if jst in ('pending_analysis', 'waiting_batch', 'generating', 'draft_ready') and (ts - jcrt) <= 240.0:
+                        continue
+            to_close.append((tail, room))
+        if to_close:
+            with db:
+                for tail, room in to_close:
+                    fixed_orphaned += mark_review_handled(
+                        db, room, tail, terminal_state='已取消', terminal_reason='orphaned_job_no_review_card',
+                        now_ts=ts,
+                    )
+    return {'ok': True, 'fixed_closed': fixed_closed, 'fixed_orphaned': fixed_orphaned, 'fixed_receipt_sync': fixed_receipt_sync, 'fixed_open': 0}
 
 
 def query_today_summary(db, *, now_ts=None):

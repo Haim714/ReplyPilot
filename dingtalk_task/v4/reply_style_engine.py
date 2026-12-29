@@ -219,9 +219,10 @@ def is_repetitive_reply(candidate, recent_self_phrases):
     return False
 
 
-def collect_recent_self_avoid_phrases(db, room_id, *, before_event_id=None, limit=6, desensitize=True):
+def collect_recent_self_avoid_phrases(db, room_id, *, before_event_id=None, limit=6, desensitize=True, room_kind=None):
     """Collect up to `limit` recent short, strictly non-sensitive `self` replies in THIS room
-    to prevent repetitive phrasing — ZERO cross-room leakage, ZERO high-risk/PII leakage!"""
+    for STRICTLY LOCAL post-generation anti-repetition checking (NEVER smuggled into cloud prompts
+    outside `included_event_ids`!). Respects `event_memory_marks` and `conversations.kind`."""
     if db is None or room_id is None:
         return []
     try:
@@ -230,6 +231,28 @@ def collect_recent_self_avoid_phrases(db, room_id, *, before_event_id=None, limi
         import personal_rules as dm
     except Exception:
         return []
+
+    if room_kind is not None:
+        try:
+            rk_row = db.execute("SELECT kind FROM conversations WHERE id=?", (int(room_id),)).fetchone()
+            if not rk_row or str(rk_row[0] or '') != str(room_kind):
+                return []
+        except Exception:
+            return []
+
+    excluded_eids = set()
+    try:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='event_memory_marks'").fetchone():
+            excluded_eids = {
+                int(r[0])
+                for r in db.execute(
+                    "SELECT event_id FROM event_memory_marks "
+                    "WHERE flag_type IN ('exclude_ai','exclude_style','exclude_memory','private_only','sensitive') "
+                    "AND flag_value=1"
+                ).fetchall()
+            }
+    except Exception:
+        excluded_eids = set()
 
     sql = """SELECT id, coalesce(body,'') FROM context_events
              WHERE room=? AND direction='self' AND coalesce(body,'')!=''"""
@@ -246,7 +269,9 @@ def collect_recent_self_avoid_phrases(db, room_id, *, before_event_id=None, limi
 
     out = []
     seen = set()
-    for _eid, raw_body in rows:
+    for eid, raw_body in rows:
+        if int(eid) in excluded_eids:
+            continue
         b = str(raw_body or '').strip()
         if not b or '\n' in b or len(b) > 36:
             continue
@@ -272,6 +297,27 @@ def collect_recent_self_avoid_phrases(db, room_id, *, before_event_id=None, limi
     return out
 
 
+def extract_included_self_avoid_phrases(included_events, *, limit=5):
+    """Extract short, non-sensitive `self` phrasing STRICTLY from already-authorized `included_events`
+    (ZERO out-of-scope DB reads, 100% bounded by `included_event_ids`!)."""
+    if not included_events:
+        return []
+    out = []
+    seen = set()
+    for it in reversed(list(included_events)):
+        if it.get('direction') != 'self':
+            continue
+        b = str(it.get('desensitized_body') or '').strip()
+        if not b or '\n' in b or len(b) > 36 or '[' in b or _DIGIT_OR_URL_RE.search(b):
+            continue
+        if b not in seen:
+            seen.add(b)
+            out.append(b)
+            if len(out) >= int(limit):
+                break
+    return out
+
+
 def effective_temperature(style, risk_level='R1', *, has_recent_avoid=False, is_polish=False):
     """Calibrate generation temperature: steady & deterministic for formal/rigorous/high-stakes,
     warm & naturally varied for casual/polite low-risk replies."""
@@ -283,41 +329,49 @@ def effective_temperature(style, risk_level='R1', *, has_recent_avoid=False, is_
         return 0.25
     if st in ('formal', 'rigorous', 'concise'):
         return 0.3
-    return 0.55 if has_recent_avoid else 0.45
+    return 0.55
 
 
 def build_style_and_anti_repeat_prompt_block(
     db, *, room_id, person_id, room_kind='direct', eff_style='natural',
     eff_desen=True, before_event_id=None, is_receipt_only=False,
+    included_events=None, never_remember=False,
 ):
     """Build concise, high-signal prompt lines for style guidance, role calibration, and anti-repetition.
-    Returns `(prompt_lines, meta_dict)` — strictly preserves `included_event_ids` and `scoped_receipt`!"""
+    STRICT CONTEXT BOUNDARY (Build 4056 P0):
+    - NEVER reads or injects ANY historical event text outside `included_events` into cloud `user_prompt`!
+    - Only injects `recent_self_avoid` into `user_prompt` when derived STRICTLY from `included_events`.
+    - Only injects private-chat contact role guidance when `room_kind == 'direct'` and not `never_remember`.
+    """
     lines = []
     style_key = eff_style if eff_style in STYLE_PROMPT_GUIDANCE else 'natural'
     lines.append(f"风格细则：{STYLE_PROMPT_GUIDANCE[style_key]}")
 
-    role = resolve_contact_role(db, person_id, room_id=room_id)
-    if role and role in ROLE_TONE_GUIDANCE:
-        lines.append(f"对象称呼与分寸：{ROLE_TONE_GUIDANCE[role]}")
+    role = ''
+    if room_kind == 'direct' and not never_remember:
+        role = resolve_contact_role(db, person_id, room_id=room_id)
+        if role and role in ROLE_TONE_GUIDANCE:
+            lines.append(f"对象称呼与分寸：{ROLE_TONE_GUIDANCE[role]}")
 
     if room_kind == 'group':
         lines.append('群聊表达：回应简洁清晰、紧扣被提及事项，不展开冗余寒暄，不带入其他私聊细节。')
 
-    recent_avoid = []
-    if not is_receipt_only and room_id is not None:
-        recent_avoid = collect_recent_self_avoid_phrases(
-            db, room_id, before_event_id=before_event_id, limit=5, desensitize=eff_desen,
-        )
-        if recent_avoid:
-            quoted = ' / '.join(f'「{p}」' for p in recent_avoid[:4])
+    prompt_recent_avoid = []
+    if not is_receipt_only:
+        prompt_recent_avoid = extract_included_self_avoid_phrases(included_events, limit=5)
+        if prompt_recent_avoid:
+            quoted = ' / '.join(f'「{p}」' for p in prompt_recent_avoid[:4])
             lines.append(
-                f"近期我方已发措辞（严禁原样照搬或只换标点重复，请自然换一种贴合当下语境的说法）：{quoted}"
+                f"本上下文中我方已发措辞（严禁原样照搬或只换标点重复，请自然换一种贴合当下语境的说法）：{quoted}"
             )
+        else:
+            lines.append('表达自然：结合对方来信自然简短作答，避免生硬客服套话或千篇一律的固定模板句。')
 
     return lines, {
         'style_key': style_key,
         'contact_role': role,
-        'recent_self_avoid': recent_avoid,
+        'prompt_recent_self_avoid': prompt_recent_avoid,
+        'recent_self_avoid': prompt_recent_avoid,
     }
 
 

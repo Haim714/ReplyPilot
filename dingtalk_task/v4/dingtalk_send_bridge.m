@@ -198,6 +198,7 @@ static BOOL backgroundAXReady(CGRect win, const BridgeInspect *s, BOOL verifiedB
         CGRectContainsRect(win,s->sendBtnBox);
 }
 
+#import "native_controls.inc"
 static void inspectForComposer(id node, CGRect wbox, int depth, int *budget, BridgeInspect *out,
                                AXUIElementRef *outComposer, AXUIElementRef *outSendBtn,
                                NSString **outComposerText) {
@@ -403,7 +404,15 @@ int main(int argc, char **argv) {
                 AXUIElementRef wBtn = NULL;
                 NSString *wTxt = @"";
                 int budget = 7000;
-                inspectForComposer(w, wb, 0, &budget, &bi, &wComp, &wBtn, &wTxt);
+                NSDictionary *nt=ntPage(w);
+                if(nt){
+                    bi.hasChatArea=1;
+                    inspectForComposer(nt[@"editor"],wb,0,&budget,&bi,&wComp,&wBtn,&wTxt);
+                    id parent=ntAttr(nt[@"editor"],kAXParentAttribute);
+                    id pane=parent?ntAttr(parent,kAXParentAttribute):nil;
+                    if(pane)for(id c in children(pane))if([roleOf(c) isEqual:@"AXButton"]&&ntBox(c).origin.y>=ntBox(nt[@"editor"]).origin.y)
+                        inspectForComposer(c,wb,0,&budget,&bi,&wComp,&wBtn,&wTxt);
+                }else inspectForComposer(w, wb, 0, &budget, &bi, &wComp, &wBtn, &wTxt);
                 // Ignore tiny offscreen DingTalk helper windows (e.g. 141x153 onscreen=0) so they never break single-window verification.
                 if (cgOn || bi.hasChatArea || bi.foundComposer) {
                     visibleCount++;

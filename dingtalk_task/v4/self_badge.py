@@ -33,11 +33,15 @@ def post_echo(db,bid,rid,base,expected,count=1):
             return None
         echo=json.loads(proof)['confirmed_chain']
         if (echo['self_event'],echo['tail'],echo['carried'],echo['new'])!=(base,base,old,0):return None
-        if not db.execute('''SELECT 1 FROM real_send_receipts WHERE id=? AND room_id=? AND self_event_id=?
-                AND platform_message_key=? AND json_extract(trigger_event_ids_json,'$[#-1]')=?
-                AND is_simulated=0 AND anomaly=0 AND needs_manual_check=0 AND submitted_at_ts IS NOT NULL
-                AND reply_kind='scoped_ack' AND room_kind='direct' AND final_status IN ('CONFIRMED_LOCAL','DELIVERED')''',
-                (echo['receipt'],rid,base,self_key,trigger)).fetchone():return None
+        if not db.execute('''SELECT 1 FROM real_send_receipts r JOIN context_events se ON se.id=r.self_event_id AND se.room=r.room_id
+                WHERE r.id=? AND r.room_id=? AND r.self_event_id=?
+                AND ((r.platform_message_key!='' AND r.platform_message_key=?)
+                     OR (r.platform_message_key='' AND ?=printf('local-ax:%d:%d',r.room_id,r.self_event_id) AND se.source='snapshot'
+                         AND NOT EXISTS(SELECT 1 FROM real_send_receipts o WHERE o.id!=r.id AND o.is_simulated=0 AND o.self_event_id=r.self_event_id)))
+                AND json_extract(r.trigger_event_ids_json,'$[#-1]')=?
+                AND r.is_simulated=0 AND r.anomaly=0 AND r.needs_manual_check=0 AND r.submitted_at_ts IS NOT NULL
+                AND r.reply_kind='scoped_ack' AND r.room_kind='direct' AND r.final_status IN ('CONFIRMED_LOCAL','DELIVERED')''',
+                (echo['receipt'],rid,base,self_key,self_key,trigger)).fetchone():return None
         events=db.execute('''SELECT id,position,direction,body,message_key,author,unixepoch(captured_at)
             FROM context_events WHERE room=? AND position>=? ORDER BY position,id LIMIT ?''',(rid,pos-1,count+3)).fetchall()
         if (len(events)!=count+2 or [r[0] for r in events[:2]]!=[trigger,base] or not events[0][5]
@@ -93,9 +97,13 @@ def proof(db,bid,rid,base,expected,incoming):
         if len(seq)!=incoming+2 or seq[0][0]!=base or seq[-1][2]!=batch[4]:return None
         if [x[1] for x in seq]!=['other','self']+['other']*incoming or len({x[5] for x in seq if x[1]=='other'})!=1:return None
         if abs(hist[0]['at']-seq[1][6])>5 or hist[1]['at']>=seq[2][6]:return None
-        receipt=db.execute('''SELECT id FROM real_send_receipts WHERE room_id=? AND self_event_id=? AND platform_message_key=?
-            AND is_simulated=0 AND final_status IN ('CONFIRMED_LOCAL','DELIVERED') AND anomaly=0 AND needs_manual_check=0
-            AND json_extract(trigger_event_ids_json,'$[#-1]')=?''',(rid,seq[1][0],seq[1][4],base)).fetchone()
+        receipt=db.execute('''SELECT r.id FROM real_send_receipts r JOIN context_events se ON se.id=r.self_event_id AND se.room=r.room_id
+            WHERE r.room_id=? AND r.self_event_id=?
+            AND ((r.platform_message_key!='' AND r.platform_message_key=?)
+                 OR (r.platform_message_key='' AND ?=printf('local-ax:%d:%d',r.room_id,r.self_event_id) AND se.source='snapshot'
+                     AND NOT EXISTS(SELECT 1 FROM real_send_receipts o WHERE o.id!=r.id AND o.is_simulated=0 AND o.self_event_id=r.self_event_id)))
+            AND r.is_simulated=0 AND r.final_status IN ('CONFIRMED_LOCAL','DELIVERED') AND r.anomaly=0 AND r.needs_manual_check=0
+            AND json_extract(r.trigger_event_ids_json,'$[#-1]')=?''',(rid,seq[1][0],seq[1][4],seq[1][4],base)).fetchone()
         if not receipt:return None
         previews=db.execute('''SELECT id,linked_event_id FROM discovery_messages WHERE room_id=? AND id>=? ORDER BY id''',(rid,prior['current_preview'])).fetchall()
         if [r[1] for r in previews]!=[x[0] for x in seq]:return None
@@ -152,7 +160,11 @@ def confirmed_chain(db,bid,rid,base,expected):
           JOIN conversations c ON c.id=e.room AND c.kind='direct'
           WHERE r.room_id=? AND r.is_simulated=0 AND r.reply_kind='scoped_ack' AND r.room_kind='direct'
           AND r.final_status IN ('CONFIRMED_LOCAL','DELIVERED') AND r.anomaly=0 AND r.needs_manual_check=0
-          AND r.submitted_at_ts IS NOT NULL AND r.platform_message_key=e.message_key AND e.direction='self'
+          AND r.submitted_at_ts IS NOT NULL
+          AND ((r.platform_message_key!='' AND r.platform_message_key=e.message_key)
+               OR (r.platform_message_key='' AND e.message_key=printf('local-ax:%d:%d',e.room,e.id) AND e.source='snapshot'
+                   AND NOT EXISTS(SELECT 1 FROM real_send_receipts o WHERE o.id!=r.id AND o.is_simulated=0 AND o.self_event_id=e.id)))
+          AND e.direction='self'
           ORDER BY r.id DESC LIMIT 1''',(rid,)).fetchone()
         if not receipt:return None
         rec,eid,pos,trigger=receipt

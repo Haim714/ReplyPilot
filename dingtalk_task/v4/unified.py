@@ -1,8 +1,8 @@
 """Read-only DingTalk capture. One explicitly selected local profile per account."""
 import argparse, hashlib, os, sqlite3, subprocess, time
 from pathlib import Path
-from sync import Timeline
 from config import PROFILE
+from sync import Timeline
 from config import DB_ROOT as ROOT, db_path, publish_path
 
 class Store:
@@ -25,13 +25,13 @@ class Store:
             rid=self.db.execute('select min(id) from conversations where title=? and platform=? and account_id=? having count(*)=1', (room,self.t.platform,self.t.account_id)).fetchone()
         if not rid:return 0,0
         return tuple(self.db.execute('select (select count(*) from events where room=?),(select count(*) from pending where room=?)',rid*2).fetchone())
-    def put(self,room,rows,evidence=None,mode='history',room_meta=None,expected_room_id=None):
+    def put(self,room,rows,evidence=None,mode='history',room_meta=None,expected_room_id=None,post_ingest_hook=None):
         if not rows or not room.strip() or '未核实' in room:raise ValueError('未核实会话')
         from sync import stable_page_digest
         digest=hashlib.sha256(repr([tuple(r) for r in rows]).encode()).hexdigest()
         stable=stable_page_digest(rows)
         self.last_resolution=self.last_room_id=None
-        self.t.ingest(room,rows,mode,evidence=evidence,room_meta=room_meta,expected_room_id=expected_room_id)
+        self.t.ingest(room,rows,mode,evidence=evidence,room_meta=room_meta,expected_room_id=expected_room_id,post_ingest_hook=post_ingest_hook)
         self.last_resolution=self.t.last_resolution
         self.last_room_id=self.last_resolution.get('room_id') if isinstance(self.last_resolution,dict) else None
         if self.last_room_id is None:

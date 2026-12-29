@@ -1,5 +1,6 @@
 """One private model transport. Only explicit per-grant consent survives restart."""
 import base64
+from collections import deque
 import os
 from pathlib import Path
 import queue
@@ -230,6 +231,12 @@ class Session:
         self.status = 'restoring' if restore else 'opening'
         self.responses = queue.Queue()
         self.lock = threading.Lock()
+        self._queue_cond = threading.Condition(self.lock)
+        self._queue = deque()
+        self._next_ticket = 0
+        self._active_ticket = None
+        self._queue_completed = 0
+        self._queue_cancelled = 0
         args=[str(HERE/'WandDraft'),str(scope[-1])]
         if identity:args.append('restore' if restore else ('direct' if direct else 'choice'))
         self.proc = subprocess.Popen(args,
@@ -260,13 +267,61 @@ class Session:
             self.proc.kill()
         self.proc.wait(timeout=2)
 
+    def queue_stats(self):
+        with self._queue_cond:
+            return {
+                'queued': len(self._queue),
+                'active_ticket': self._active_ticket,
+                'completed': self._queue_completed,
+                'cancelled_before_send': self._queue_cancelled,
+            }
+
     def request(self, body, cancel):
-        if not self.lock.acquire(blocking=False):
-            return None,'request_in_flight',0
+        # Build 4058 P1-02: Strict FIFO ticket queue for concurrent multi-contact GPT requests.
+        # - Scales queue-wait budget with queue position so 4 simultaneous contacts NEVER falsely
+        #   time out waiting behind earlier contacts!
+        # - Cancels cleanly with attempts=0 (ZERO billing!) if revoked/superseded while queued!
+        # - Once a ticket owns the WandDraft pipe, executes strictly single-shot (attempts=1 max, zero double-billing!).
+        with self._queue_cond:
+            self._next_ticket += 1
+            my_ticket = self._next_ticket
+            self._queue.append(my_ticket)
+            my_pos = len(self._queue)
+            # Budget up to 45s per queued slot ahead (min 90s, capped at 240s) so slow real API turns never starve later contacts
+            queue_deadline = time.time() + min(240.0, max(90.0, 45.0 * my_pos))
+            try:
+                while self._active_ticket is not None or (self._queue and self._queue[0] != my_ticket):
+                    if cancel.is_set() or (HERE/'.sync-stop').exists() or time.time()>=self.scope[-1]:
+                        if my_ticket in self._queue:
+                            self._queue.remove(my_ticket)
+                        self._queue_cancelled += 1
+                        self._queue_cond.notify_all()
+                        return None, 'cancelled', 0
+                    if self.status != 'ready' or self.proc.poll() is not None:
+                        if my_ticket in self._queue:
+                            self._queue.remove(my_ticket)
+                        self._queue_cond.notify_all()
+                        return None, 'keychain_confirmation_required', 0
+                    if time.time() >= queue_deadline:
+                        if my_ticket in self._queue:
+                            self._queue.remove(my_ticket)
+                        self._queue_cond.notify_all()
+                        return None, 'request_in_flight', 0
+                    self._queue_cond.wait(timeout=0.1)
+                if self._queue and self._queue[0] == my_ticket:
+                    self._queue.popleft()
+                self._active_ticket = my_ticket
+            except BaseException:
+                if my_ticket in self._queue:
+                    self._queue.remove(my_ticket)
+                self._queue_cond.notify_all()
+                raise
         try:
             if len(body)>524288 or self.status!='ready' or self.proc.poll() is not None:
                 return None,'keychain_confirmation_required',0
             if cancel.is_set() or (HERE/'.sync-stop').exists() or time.time()>=self.scope[-1]:
+                with self._queue_cond:
+                    self._queue_cancelled += 1
                 return None,'cancelled',0
             try:
                 self.proc.stdin.write(base64.b64encode(body)+b'\n')
@@ -281,6 +336,8 @@ class Session:
                 try:
                     decoded = base64.b64decode(line[3:],validate=True).decode()
                     record_runtime_outcome(ok=True)
+                    with self._queue_cond:
+                        self._queue_completed += 1
                     return decoded,None,1
                 except ValueError:
                     record_runtime_outcome(ok=False, error_code='invalid_json')
@@ -295,7 +352,10 @@ class Session:
             record_runtime_outcome(ok=False, error_code=code)
             return None,code,1
         finally:
-            self.lock.release()
+            with self._queue_cond:
+                if self._active_ticket == my_ticket:
+                    self._active_ticket = None
+                self._queue_cond.notify_all()
 
 
 def record_runtime_outcome(*, ok, error_code=''):

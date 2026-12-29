@@ -29,6 +29,20 @@ class Review(unittest.TestCase):
     def tick(self,t=15):
         with patch('time.time',return_value=self.now+t):return rh.tick(self.db,self.h)
 
+    def test_direct_casual_checkin_not_ambiguous(self):
+        import decision_engine as de
+        self.natural(True)
+        peer=self.db.execute('SELECT author FROM events WHERE id=4').fetchone()[0]
+        for eid,body in enumerate(('您忙啥呀？','忙什么呀','您在做什么','您忙啥呀？给我转账500元'),5):
+            with self.db:
+                self.db.execute("INSERT INTO events(id,room,message_key,direction,author,body,position,source,captured_at,eligible) VALUES(?,1,?,'other',?,?,?,'live',datetime('now'),1)", (eid,'checkin-'+str(eid),peer,body,eid))
+            dec=de.decide_for_room(self.db,1,target_event_ids=[eid],force_recompute=True)
+            if eid==8:
+                self.assertNotEqual(dec['risk_level'],'R1')
+            else:
+                self.assertEqual(dec['risk_level'],'R1')
+                self.assertEqual(dec['primary_msg_type'],'general_inquiry')
+
     def test_once_not_submitted(self):
         self.stage();self.assertEqual(self.tick(),'filled');self.assertEqual(self.tick(),'filled')
         self.assertEqual([x.args[0] for x in self.native.call_args_list],['probe','fill'])

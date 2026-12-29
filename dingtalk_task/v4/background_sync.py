@@ -4,6 +4,7 @@ from config import PROFILE
 from unified import Store,ROOT
 from config import db_path, verify_db, publish_path
 import auto_sync
+import build_version as BV_RT
 try:
     import memory_engine as ME
 except Exception:
@@ -105,7 +106,7 @@ def failure_payload(e):
 
 def count_pending():
     """打开 Store 前只读统计全库待定位，避免把重启时的自动合并漏掉。"""
-    path=db_path('个人')
+    path=db_path(PROFILE)
     if not path.exists():return None
     try:
         with sqlite3.connect('file:'+str(path)+'?mode=ro',uri=True,timeout=2) as db:
@@ -289,6 +290,331 @@ def resolve_real_account_evidence(db, *, observed_self_label=None, observed_ding
     }
 
 
+def _hash16(text):
+    s = str(text or '').strip()
+    return hashlib.sha256(s.encode('utf-8')).hexdigest()[:16] if s else ''
+
+
+def _notify_account_reconfirm_once(new_pid, reason_zh):
+    """Send at most ONE macOS desktop notification per restarted DingTalk PID when automatic
+    account re-verification genuinely fails (e.g. account switched or logged out)."""
+    try:
+        marker = HERE / '.last-reconfirm-notified-pid'
+        prev = marker.read_text().strip() if marker.is_file() else ''
+        if prev == str(int(new_pid or 0)):
+            return
+        marker.write_text(str(int(new_pid or 0)))
+        msg = str(reason_zh or '钉钉已重启，需要确认当前登录账号后恢复自动回复').replace('"', "'")
+        subprocess.Popen(
+            ['osascript', '-e', f'display notification "{msg}" with title "信笺助手 · 账号安全提醒"'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def refresh_account_ui_fingerprint(db, pid, *, scan_data=None):
+    """Capture a strictly public-UI, hash-only fingerprint of the verified DingTalk account's
+    sidebar `AXList` (self-chat `我（...）` + authorized rooms' permanent `AXIdentifier`s).
+    Zero credentials, zero tokens, zero plaintext names stored."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        row = db.execute("SELECT value FROM sync_state WHERE key='verified_account_binding'").fetchone()
+    except sqlite3.Error:
+        return None
+    if not row or not row[0]:
+        return None
+    try:
+        b = json.loads(row[0])
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(b, dict) or not b.get('verified') or b.get('dingtalk_pid') != pid:
+        return None
+
+    scan = scan_data
+    if not isinstance(scan, dict) or not scan.get('ok'):
+        try:
+            import native_multiroom as nmr
+            scan = nmr.scan_sidebar(max_rows=120, expected_pid=pid)
+        except Exception:
+            return None
+    if not isinstance(scan, dict) or not scan.get('ok'):
+        return None
+    rows = scan.get('rows') or []
+    if not rows:
+        return None
+
+    by_title = {}
+    self_rows = []
+    for r in rows:
+        t = str(r.get('title') or '').strip()
+        if not t:
+            continue
+        by_title.setdefault(t, []).append(r)
+        if t.startswith('我（') and t.endswith('）') and len(t) >= 4:
+            self_rows.append(r)
+        elif t.startswith('我(') and t.endswith(')') and len(t) >= 4:
+            self_rows.append(r)
+
+    fp = dict(b.get('ui_fingerprint') or {})
+    if len(self_rows) == 1:
+        st = str(self_rows[0].get('title') or '').strip()
+        inner = st[2:-1].strip()
+        sident = str(self_rows[0].get('identifier') or '').strip()
+        fp['self_chat_title_hash'] = _hash16(st)
+        fp['self_chat_name_hash'] = _hash16(inner)
+        if sident:
+            fp['self_chat_conv_id_hash'] = _hash16(sident)
+
+    auth_map = dict(fp.get('authorized_conv_id_hashes') or {})
+    direct_map = dict(fp.get('direct_conv_id_hashes') or {})
+    group_map = dict(fp.get('group_conv_id_hashes') or {})
+    try:
+        import native_multiroom as nmr
+        auth_rooms = nmr.authorized_rooms(db)
+    except Exception:
+        auth_rooms = {}
+    for rid, info in auth_rooms.items():
+        hits = by_title.get(info['title']) or []
+        if len(hits) == 1:
+            ident = str(hits[0].get('identifier') or '').strip()
+            if ident:
+                ih = _hash16(ident)
+                auth_map[str(int(rid))] = ih
+                if info.get('kind') == 'direct':
+                    direct_map[str(int(rid))] = ih
+                elif info.get('kind') == 'group':
+                    group_map[str(int(rid))] = ih
+    if auth_map:
+        fp['authorized_conv_id_hashes'] = auth_map
+    if direct_map:
+        fp['direct_conv_id_hashes'] = direct_map
+    if group_map:
+        fp['group_conv_id_hashes'] = group_map
+    if not fp.get('self_chat_title_hash') and not auth_map:
+        return None
+    fp['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%S')
+    if fp == b.get('ui_fingerprint'):
+        return fp
+    b['ui_fingerprint'] = fp
+    try:
+        with db:
+            db.execute("INSERT OR REPLACE INTO sync_state(key,value) VALUES('verified_account_binding',?)", (json.dumps(b, ensure_ascii=False),))
+    except sqlite3.Error:
+        return None
+    return fp
+
+
+def try_auto_reverify_after_restart(db, new_pid, *, page=None, scan_data=None, now_ts=None):
+    """Safely auto-reverify the SAME DingTalk account after DingTalk restarts (PID change) using
+    multi-factor public Accessibility UI evidence (permanent account-scoped AXIdentifier hashes +
+    self-chat `我（...）` name hash + DB transcript overlap).
+    HARD-REJECTS whenever a different `我（...）` self-chat is detected, binding is expired/revoked,
+    or multi-factor proof is insufficient — NEVER bypasses genuine account switches!"""
+    if not isinstance(new_pid, int) or new_pid <= 0:
+        return {'ok': False, 'reason': 'invalid_pid'}
+    ts = float(now_ts if now_ts is not None else time.time())
+    cur = resolve_real_account_evidence(db, observed_dingtalk_pid=new_pid, window_readable=True, now_ts=ts)
+    if cur.get('live_account_verified'):
+        return {'ok': True, 'reason': 'already_verified'}
+    if cur.get('account_evidence_source') != 'account_reconfirm_required_after_app_restart':
+        return {'ok': False, 'reason': str(cur.get('account_evidence_source') or 'not_restart_reconfirm')}
+    row = db.execute("SELECT value FROM sync_state WHERE key='verified_account_binding'").fetchone()
+    if not row or not row[0]:
+        return {'ok': False, 'reason': 'binding_missing'}
+    try:
+        b = json.loads(row[0])
+    except (ValueError, TypeError):
+        return {'ok': False, 'reason': 'binding_corrupt'}
+    if not isinstance(b, dict) or not b.get('verified'):
+        return {'ok': False, 'reason': 'binding_unverified'}
+    exp_ts = b.get('expires_at_ts')
+    if exp_ts is not None and ts > float(exp_ts):
+        return {'ok': False, 'reason': 'account_binding_expired'}
+
+    scan = scan_data
+    if not isinstance(scan, dict) or not scan.get('ok'):
+        try:
+            import native_multiroom as nmr
+            scan = nmr.scan_sidebar(max_rows=120, expected_pid=new_pid)
+        except Exception:
+            return {'ok': False, 'reason': 'sidebar_scan_failed'}
+    if not isinstance(scan, dict) or not scan.get('ok'):
+        return {'ok': False, 'reason': str((scan or {}).get('reason') or 'sidebar_unreadable')}
+    rows = scan.get('rows') or []
+    if not rows:
+        return {'ok': False, 'reason': 'sidebar_empty'}
+
+    # Collect live sidebar facts (hashes only!)
+    live_ident_hashes = {_hash16(r.get('identifier')) for r in rows if str(r.get('identifier') or '').strip()}
+    by_title = {}
+    live_self_rows = []
+    for r in rows:
+        t = str(r.get('title') or '').strip()
+        if not t:
+            continue
+        by_title.setdefault(t, []).append(r)
+        if (t.startswith('我（') and t.endswith('）') and len(t) >= 4) or (t.startswith('我(') and t.endswith(')') and len(t) >= 4):
+            live_self_rows.append(r)
+
+    fp = b.get('ui_fingerprint') if isinstance(b.get('ui_fingerprint'), dict) else {}
+    bound_self_title_h = str(fp.get('self_chat_title_hash') or '').strip()
+    bound_self_name_h = str(fp.get('self_chat_name_hash') or '').strip()
+    bound_self_conv_h = str(fp.get('self_chat_conv_id_hash') or '').strip()
+    bound_auth_convs = fp.get('authorized_conv_id_hashes') if isinstance(fp.get('authorized_conv_id_hashes'), dict) else {}
+
+    # Also collect DB self-chat hashes as fallback reference if `ui_fingerprint` hasn't been seeded yet
+    db_self_title_hashes = set()
+    db_self_name_hashes = set()
+    try:
+        for (st,) in db.execute(
+            "SELECT title FROM conversations WHERE platform='dingtalk' AND account_id='default' AND (title LIKE '我（%)' OR title LIKE '我（%）' OR title LIKE '我(%)')"
+        ).fetchall():
+            st_s = str(st or '').strip()
+            if len(st_s) >= 4:
+                db_self_title_hashes.add(_hash16(st_s))
+                db_self_name_hashes.add(_hash16(st_s[2:-1].strip()))
+    except sqlite3.Error:
+        pass
+    expected_self_title_hashes = ({bound_self_title_h} if bound_self_title_h else set()) | db_self_title_hashes
+    expected_self_name_hashes = ({bound_self_name_h} if bound_self_name_h else set()) | db_self_name_hashes
+
+    # HARD NEGATIVE GUARD: If live DingTalk shows a `我（...）` self-chat that contradicts our bound self-chat -> ACCOUNT SWITCHED!
+    self_title_matched = False
+    self_conv_matched = False
+    for sr_row in live_self_rows:
+        st = str(sr_row.get('title') or '').strip()
+        sh = _hash16(st)
+        nh = _hash16(st[2:-1].strip())
+        ch = _hash16(sr_row.get('identifier'))
+        if expected_self_title_hashes and (sh not in expected_self_title_hashes) and (nh not in expected_self_name_hashes):
+            _notify_account_reconfirm_once(new_pid, '检测到重启后的钉钉账号与原绑定不一致，已暂停自动回复，请打开信笺助手确认账号')
+            return {'ok': False, 'reason': 'account_changed_self_chat_mismatch'}
+        if sh in expected_self_title_hashes or nh in expected_self_name_hashes:
+            self_title_matched = True
+        if bound_self_conv_h and ch and ch == bound_self_conv_h:
+            self_conv_matched = True
+
+    # Count matched permanent account-scoped DIRECT conversation IDs (in DingTalk, 1-on-1 DM
+    # AXIdentifiers encode self_uid:peer_uid so they are strictly account-unique, whereas shared
+    # work group AXIdentifiers can match another coworker in the same group and NEVER prove identity alone!)
+    direct_convs_fp = fp.get('direct_conv_id_hashes') if isinstance(fp.get('direct_conv_id_hashes'), dict) else {}
+    if not direct_convs_fp and bound_auth_convs:
+        # Backward-compat with 4070 `authorized_conv_id_hashes`: filter strictly to kind='direct' rooms!
+        for rid_s, conv_h in bound_auth_convs.items():
+            try:
+                ck = db.execute("SELECT kind FROM conversations WHERE id=?", (int(rid_s),)).fetchone()
+                if ck and ck[0] == 'direct':
+                    direct_convs_fp[str(rid_s)] = conv_h
+            except (sqlite3.Error, ValueError, TypeError):
+                pass
+    matched_direct_room_ids = []
+    for rid_s, conv_h in direct_convs_fp.items():
+        if conv_h and conv_h in live_ident_hashes:
+            try:
+                matched_direct_room_ids.append(int(rid_s))
+            except (ValueError, TypeError):
+                pass
+    matched_conv_count = len(matched_direct_room_ids)
+
+    # Check live chat transcript overlap against our DB if `page` is available (recording room kind!)
+    hist_overlap = 0
+    hist_room_kind = ''
+    if page and isinstance(page, tuple) and len(page) == 2:
+        try:
+            ov = native_overlap_info(db, page)
+            hist_overlap = int(ov.get('native_overlap') or 0)
+            mrid = ov.get('native_matched_room_id')
+            if mrid:
+                ck = db.execute("SELECT kind FROM conversations WHERE id=?", (int(mrid),)).fetchone()
+                hist_room_kind = str(ck[0] or '') if ck else ''
+        except Exception:
+            hist_overlap = 0
+
+    # P0-02 (Build 4071): Strict multi-factor account-unique verification rule.
+    # - With persisted direct AXIdentifier fingerprint: require >=2 direct DM AXIdentifiers, OR
+    #   (self_conv_matched + >=1 direct DM AXIdentifier), OR (self_title_matched + >=1 direct DM AXIdentifier + >=3 overlap).
+    # - Without fingerprint (cold bootstrap): NEVER rely on room titles + group history alone!
+    #   Require explicit self_title_matched (`我(...)` matching bound/DB self identity) + >=1 direct room + >=5 DIRECT DM overlap!
+    verified_ok = False
+    proof_mode = ''
+    if direct_convs_fp or bound_self_conv_h:
+        if matched_conv_count >= 2:
+            verified_ok = True; proof_mode = 'multi_direct_conv_id_match'
+        elif self_conv_matched and matched_conv_count >= 1:
+            verified_ok = True; proof_mode = 'self_and_direct_conv_id_match'
+        elif self_title_matched and matched_conv_count >= 1 and hist_overlap >= 3:
+            verified_ok = True; proof_mode = 'self_title_direct_conv_and_history_match'
+    else:
+        try:
+            import native_multiroom as nmr
+            auth_rooms = nmr.authorized_rooms(db, now_ts=ts)
+        except Exception:
+            auth_rooms = {}
+        matched_direct_titles = [
+            int(rid) for rid, info in auth_rooms.items()
+            if info.get('kind') == 'direct' and len(by_title.get(info['title']) or []) == 1
+        ]
+        if self_title_matched and len(matched_direct_titles) >= 1 and hist_room_kind == 'direct' and hist_overlap >= 5:
+            verified_ok = True
+            proof_mode = 'bootstrap_self_and_direct_history_match'
+
+    if not verified_ok:
+        _notify_account_reconfirm_once(new_pid, '钉钉已重启，未能自动核验登录账号，请在信笺助手中重新确认账号后恢复自动回复')
+        return {
+            'ok': False, 'reason': 'insufficient_restart_evidence',
+            'matched_conv_count': matched_conv_count, 'self_title_matched': self_title_matched,
+            'self_conv_matched': self_conv_matched, 'hist_overlap': hist_overlap,
+        }
+
+    # Multi-factor proof PASSED! Atomically rebind PID + active room test pairs + refresh UI fingerprint.
+    old_pid = b.get('dingtalk_pid')
+    b['dingtalk_pid'] = int(new_pid)
+    b['source'] = 'auto_reverified_after_restart'
+    b['last_auto_reverified_at'] = time.strftime('%Y-%m-%dT%H:%M:%S')
+    b['auto_reverify_evidence'] = {
+        'proof_mode': proof_mode,
+        'prev_pid': old_pid,
+        'new_pid': int(new_pid),
+        'matched_conv_count': matched_conv_count,
+        'self_title_matched': self_title_matched,
+        'self_conv_matched': self_conv_matched,
+        'hist_overlap': hist_overlap,
+    }
+    with db:
+        db.execute("INSERT OR REPLACE INTO sync_state(key,value) VALUES('verified_account_binding',?)", (json.dumps(b, ensure_ascii=False),))
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='ack_test_pairs'").fetchone():
+            db.execute(
+                "UPDATE ack_test_pairs SET dt_pid=? WHERE grant_id IN (SELECT grant_id FROM ack_grants WHERE expires>?)",
+                (int(new_pid), ts),
+            )
+    # Refresh & persist the full UI fingerprint under the newly verified PID
+    refresh_account_ui_fingerprint(db, int(new_pid), scan_data=scan)
+    try:
+        import scoped_reply as _sr_rb
+        _sr_rb.recover_same_pid_baselines(db, live_dt_pid=int(new_pid))
+    except Exception:
+        pass
+    try:
+        import native_multiroom as nmr
+        nmr.reset_state()
+    except Exception:
+        pass
+    try:
+        import draft_session as _ds_r
+        _ds_r.poll(db, dingtalk_pid=int(new_pid))
+    except Exception:
+        pass
+    try:
+        marker = HERE / '.last-reconfirm-notified-pid'
+        if marker.is_file():
+            marker.unlink()
+    except Exception:
+        pass
+    return {'ok': True, 'reason': 'auto_reverified_after_restart', 'proof_mode': proof_mode, 'matched_conv_count': matched_conv_count}
+
+
 def confirm_account_binding(db, *, account_id='default', self_label='', dingtalk_pid=None, source='user_confirmed_binding', confidence=0.95, expires_after_sec=None):
     """P0-03 (Build 4030): Persist an explicit user/public-profile verified account binding (zero secrets)."""
     lbl = str(self_label or '').strip()
@@ -309,10 +635,45 @@ def confirm_account_binding(db, *, account_id='default', self_label='', dingtalk
     return rec
 
 
-def verify_visible_chat_bottom(db, room_id, page_rows, *, scroll_cursor=None, is_scrolling=False):
-    """P0-03 (Build 4030): Genuine visible-window vs DB-latest chat bottom comparison with
-    same-body disambiguation. NEVER matches a duplicate-body historical message as latest,
-    and NEVER assumes bottom when both stable message_key and scroll_cursor are absent!"""
+def independent_bottom_probe(expected_room_title=None):
+    """P0 (逻辑增量 4061/4062): Read-only AX bottom evidence independent of DB/appended messages.
+
+    Never fabricates trust: returns independent_bottom_evidence=True only from an actual
+    AXVerticalScrollBar at bottom, or content-container bottom aligned with the chat
+    viewport/toolbar bottom, and False whenever a '回到最新消息' hint is visible.
+    Also reports the AX room title actually probed so callers can bind evidence to a room.
+    """
+    exe = HERE / 'bottom_geometry_probe'
+    if not exe.exists():
+        return {'ok': False, 'independent_bottom_evidence': False, 'reason': 'probe_unavailable'}
+    argv = [str(exe)]
+    want = str(expected_room_title or '').strip()
+    if want:
+        argv += ['--room-title', want]
+    try:
+        p = subprocess.run(argv, capture_output=True, timeout=8)
+        for line in reversed(p.stdout.decode('utf-8', 'replace').splitlines()):
+            s = line.strip()
+            if s.startswith('{'):
+                try:
+                    obj = json.loads(s)
+                    if isinstance(obj, dict) and 'ok' in obj:
+                        if 'independent_bottom_evidence' not in obj:
+                            obj['independent_bottom_evidence'] = False
+                            obj.setdefault('reason', 'probe_not_ready')
+                        return obj
+                except (ValueError, TypeError):
+                    pass
+        return {'ok': False, 'independent_bottom_evidence': False, 'reason': 'probe_invalid_output'}
+    except (OSError, subprocess.SubprocessError):
+        return {'ok': False, 'independent_bottom_evidence': False, 'reason': 'probe_failed'}
+
+
+def verify_visible_chat_bottom(db, room_id, page_rows, *, scroll_cursor=None, is_scrolling=False, independent_bottom=None):
+    """P0-03 (Build 4030) + P0 (逻辑增量 4061): Genuine visible-window vs DB-latest chat
+    bottom comparison with same-body disambiguation. NEVER matches a duplicate-body
+    historical message as latest, and NEVER establishes bottom trust from appended rows
+    without independent AX bottom evidence."""
     if room_id is None or not page_rows:
         return {
             'bottom_evidence_trusted': False,
@@ -392,27 +753,63 @@ def verify_visible_chat_bottom(db, room_id, page_rows, *, scroll_cursor=None, is
         except (ValueError, TypeError):
             sc_val = None
 
-    scrolled_up = (sc_val is not None and sc_val < 0.92)
+    try:
+        _crow = db.execute('select title from conversations where id=?', (int(room_id),)).fetchone()
+    except (sqlite3.Error, ValueError, TypeError):
+        _crow = None
+    expected_title = str(_crow[0] or '').strip() if _crow else ''
+    # P0-02 (逻辑增量 4062): EVERY bottom verification path (main loop, background passive read,
+    # cross-session read, review handoff, pre-send guard) resolves independent AX bottom evidence
+    # through this single entry. No caller can silently fall back to DB-matching alone.
+    ib = independent_bottom if isinstance(independent_bottom, dict) else None
+    if ib is None:
+        try:
+            ib = independent_bottom_probe(expected_room_title=expected_title)
+        except Exception:
+            ib = {'ok': False, 'independent_bottom_evidence': False, 'reason': 'probe_failed'}
+        if not isinstance(ib, dict):
+            ib = {'ok': False, 'independent_bottom_evidence': False, 'reason': 'probe_failed'}
+    ib_jump = bool(ib.get('jump_hint'))
+    ib_scrolled_up = bool(ib.get('has_content_geometry') and ib.get('at_bottom_geometry') is False)
+    probe_room = str(ib.get('room') or '').strip()
+    probe_bound = bool(expected_title and probe_room and probe_room == expected_title)
+    if ib.get('independent_bottom_evidence'):
+        independent_ok = bool(not ib_jump and not ib_scrolled_up and probe_bound)
+        independent_reason = str(ib.get('reason') or 'independent_bottom_probe')
+        if not probe_bound and not ib_jump and not ib_scrolled_up:
+            independent_reason = 'independent_probe_room_mismatch'
+    else:
+        independent_ok = False
+        independent_reason = str(ib.get('reason') or 'no_independent_bottom_evidence')
+    scrolled_up = (sc_val is not None and sc_val < 0.92) or ib_scrolled_up
     missing_both_key_and_scroll = (not matched_by_key) and (sc_val is None)
     behind_latest = (vis_tail_pos is not None and latest_db_pos is not None and int(vis_tail_pos) < int(latest_db_pos))
-    in_hist = bool(is_scrolling or has_jump_hint or scrolled_up or behind_latest)
     matched_latest = (vis_tail_eid is not None and latest_db_eid is not None and int(vis_tail_eid) == int(latest_db_eid))
-    trusted = bool((not in_hist) and (not ambiguous_tail) and (not missing_both_key_and_scroll) and matched_latest)
+    if (behind_latest and not matched_latest and matched_by_key and independent_ok
+            and vis_tail_pos is not None and _has_only_nontext_after(db, int(room_id), int(vis_tail_pos))):
+        behind_latest = False
+        matched_latest = True
+    in_hist = bool(is_scrolling or has_jump_hint or ib_jump or scrolled_up or behind_latest)
+    trusted = bool((not in_hist) and (not ambiguous_tail) and (not missing_both_key_and_scroll)
+                   and matched_latest and independent_ok)
 
     if is_scrolling:
         reason = 'user_scrolling'
-    elif has_jump_hint:
+    elif has_jump_hint or ib_jump:
         reason = 'jump_to_bottom_hint_visible'
     elif scrolled_up:
         reason = 'scrolled_up_history_browse'
     elif ambiguous_tail:
         reason = 'ambiguous_same_body_tail'
-    elif missing_both_key_and_scroll:
-        reason = 'missing_key_and_scroll_cursor'
     elif behind_latest:
         reason = 'visible_tail_behind_db_latest'
+    elif not independent_ok:
+        reason = ('independent_probe_room_mismatch'
+                  if independent_reason == 'independent_probe_room_mismatch' else 'no_independent_bottom_evidence')
     elif not matched_latest:
         reason = 'visible_tail_unmatched'
+    elif missing_both_key_and_scroll:
+        reason = 'missing_key_and_scroll_cursor'
     else:
         reason = 'matched_visible_tail_and_db_latest'
 
@@ -423,15 +820,427 @@ def verify_visible_chat_bottom(db, room_id, page_rows, *, scroll_cursor=None, is
         'latest_db_event_id': latest_db_eid,
         'bottom_verified_at': (time.strftime('%Y-%m-%dT%H:%M:%S') if trusted else None),
         'bottom_evidence_reason': reason,
+        'independent_bottom_evidence': independent_ok,
+        'independent_bottom_reason': independent_reason,
         'scroll_cursor': (round(sc_val, 3) if sc_val is not None else None),
         'matched_by_key': matched_by_key,
         'ambiguous_tail': ambiguous_tail,
     }
 
 
-def read(metadata=None):
+import re as _re
+_NATIVE_NONTEXT_RE = _re.compile(r'^\[[^\]]{1,8}\]$')
+
+
+def _is_native_nontext_row(body, message_key=None, has_links=True):
+    """True for bubbles that Native Cocoa AXTextArea does not render: bracketed non-text media
+    placeholders ([图片]/[表情]/[语音]/[文件]) or legacy unkeyed 1-2 char orphan rows with 0 capture_links."""
+    b = str(body or '').strip()
+    if _NATIVE_NONTEXT_RE.match(b):
+        return True
+    if (not message_key) and (not has_links) and len(b) <= 2:
+        return True
+    return False
+
+
+def _native_visible_history(db, rid, limit=100):
+    """Return chronological [(id, position, direction, body, author, message_key), ...] for rows
+    renderable as native Cocoa AXTextArea bubbles (skipping non-text media placeholders / orphan fragments)."""
+    cols = {r[1] for r in db.execute("PRAGMA table_info(context_events)").fetchall()}
+    has_key = 'message_key' in cols
+    has_auth = 'author' in cols
+    has_links_tbl = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='capture_links'").fetchone())
+    sel_auth = 'author' if has_auth else 'NULL'
+    sel_key = 'message_key' if has_key else 'NULL'
+    raw = db.execute(
+        f"SELECT id, position, direction, body, {sel_auth}, {sel_key} "
+        f"FROM context_events WHERE room=? AND position IS NOT NULL "
+        f"ORDER BY position DESC, id DESC LIMIT ?",
+        (int(rid), int(limit)),
+    ).fetchall()
+    out = []
+    for eid, pos, direction, body, author, mkey in reversed(raw):
+        if direction not in ('self', 'other'):
+            continue
+        has_links = True
+        if has_links_tbl and (not mkey) and len(str(body or '').strip()) <= 2:
+            has_links = bool(db.execute("SELECT 1 FROM capture_links WHERE event_id=? LIMIT 1", (int(eid),)).fetchone())
+        if _is_native_nontext_row(body, message_key=mkey, has_links=has_links):
+            continue
+        out.append((eid, pos, direction, body, author, mkey))
+    return out
+
+
+def _has_only_nontext_after(db, rid, pos, upper_pos=None):
+    """True when every context_events row strictly after `pos` (and strictly before `upper_pos` if given)
+    is a non-text media placeholder or unkeyed orphan row — ZERO real text messages skipped."""
+    has_links_tbl = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='capture_links'").fetchone())
+    if upper_pos is None:
+        rows = db.execute(
+            "SELECT id, direction, body, message_key FROM context_events WHERE room=? AND position>?",
+            (int(rid), int(pos)),
+        ).fetchall()
+    else:
+        rows = db.execute(
+            "SELECT id, direction, body, message_key FROM context_events WHERE room=? AND position>? AND position<?",
+            (int(rid), int(pos), int(upper_pos)),
+        ).fetchall()
+    for eid, direction, body, mkey in rows:
+        if direction not in ('self', 'other'):
+            continue
+        has_links = True
+        if has_links_tbl and (not mkey) and len(str(body or '').strip()) <= 2:
+            has_links = bool(db.execute("SELECT 1 FROM capture_links WHERE event_id=? LIMIT 1", (int(eid),)).fetchone())
+        if not _is_native_nontext_row(body, message_key=mkey, has_links=has_links):
+            return False
+    return True
+
+
+def native_overlap_info(db,page):
+    # A display-only match is not an authorization, a send target or a durable event key.
+    title,rows=page
+    rooms=db.execute('select id from conversations where title=? limit 2',(title,)).fetchall()
+    if len(rooms)!=1:return {'native_overlap':0}
+    rid=rooms[0][0]
+    vis=[(r[1],r[3]) for r in rows if r[1] in ('self','other')]
+    history=[(r[2],r[3]) for r in _native_visible_history(db,rid,limit=100)]
+    n=max((k for k in range(1,min(len(vis),len(history))+1) if history[-k:]==vis[:k]),default=0)
+    out={'native_overlap':n}
+    if n>=3 and len(set(vis[:n]))>=3:out['native_matched_room_id']=rid
+    return out
+
+
+def _resolve_native_group_speaker(db, rid, sender_name):
+    """Resolve a native group speaker label strictly to an existing verified human identity in this group."""
+    name = str(sender_name or '').strip()
+    if not name or name == '身份未确认':
+        return None
+    hits = db.execute(
+        """SELECT i.id FROM identities i
+           LEFT JOIN identity_links l ON l.identity_id=i.id
+           LEFT JOIN people p ON p.id=coalesce(l.person_id, i.person)
+           WHERE i.room=? AND i.sender_type='human' AND coalesce(i.auto_link_blocked,0)=0
+             AND coalesce(l.person_id, i.person) IS NOT NULL
+             AND (i.label=? OR i.display_name=? OR p.display_name=? OR p.name=?)""",
+        (int(rid), name, name, name, name),
+    ).fetchall()
+    uniq = sorted({int(r[0]) for r in hits})
+    return uniq[0] if len(uniq) == 1 else None
+
+
+def native_authorized_fallback(db, page, meta, pid):
+    """Strict opt-in anchor/append guard for explicitly authorized direct/group rooms when standard
+    `native_overlap >= 3` cannot fire (e.g., short 3-row screen scrolled by 1 -> overlap=2, burst >3
+    new messages while on another room, or cold re-anchor on an authorized group chat with 4+ new messages).
+    NEVER authorizes unconfigured rooms, unverified accounts, scrollback pages, or unknown group speakers."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    if not isinstance(meta, dict) or meta.get('reader_path') != 'native_table' or not meta.get('read_only') or not meta.get('native_bottom'):
+        return None
+    acct = resolve_real_account_evidence(db, observed_dingtalk_pid=pid, window_readable=True)
+    if not acct.get('live_account_verified') or acct.get('account_id') != 'default':
+        return None
+    b_row = db.execute("SELECT value FROM sync_state WHERE key='verified_account_binding'").fetchone()
+    if not b_row:
+        return None
     try:
-        p=subprocess.run([str(HERE/'passive_reader')],capture_output=True,timeout=15)
+        binding = json.loads(b_row[0])
+    except Exception:
+        return None
+    if binding.get('dingtalk_pid') != pid:
+        return None
+    title, rows = page
+    rooms = db.execute(
+        "SELECT id, kind, identity_status FROM conversations WHERE title=? AND platform='dingtalk' AND account_id='default' LIMIT 2",
+        (title,),
+    ).fetchall()
+    if len(rooms) != 1:
+        return None
+    rid, kind, id_status = int(rooms[0][0]), str(rooms[0][1] or ''), str(rooms[0][2] or '')
+    if kind not in ('direct', 'group') or id_status not in ('confirmed', 'inferred'):
+        return None
+    vis_full = [r for r in rows if r[1] in ('self', 'other')]
+    vis = [(r[1], r[3]) for r in vis_full]
+    if len(vis) < 3 or len(set(vis)) < 3:
+        return None
+    if kind == 'direct':
+        import personal_rules as dm, dm_modes as _dmm
+        rule = dm.get(db, rid)
+        if not rule or rule.get('mode') not in ('natural', 'draft') or not rule.get('author') or not rule.get('person'):
+            return None
+        if not _dmm.verified(db, rid, rule['person'], rule['author']):
+            return None
+    else:
+        import group_rules as gr
+        grule = gr.get(db, rid)
+        if not grule or grule.get('mode') not in ('at_auto', 'all_auto', 'draft'):
+            return None
+        # Every visible `other` bubble in the group MUST have a uniquely resolved verified human speaker!
+        for r in vis_full:
+            if r[1] == 'other' and _resolve_native_group_speaker(db, rid, r[2]) is None:
+                return None
+    hist_full = _native_visible_history(db, rid, limit=100)
+    history = [(r[2], r[3]) for r in hist_full]
+    overlap = max((k for k in range(1, min(len(vis), len(history)) + 1) if history[-k:] == vis[:k]), default=0)
+    if overlap >= len(vis):
+        return None
+    # Anti-scrollback: reject if full visible screen (or any 3-row run of the new suffix) already exists in history!
+    if len(history) >= len(vis) and any(history[i:i + len(vis)] == vis for i in range(len(history) - len(vis) + 1)):
+        return None
+    new_part = vis[overlap:]
+    if len(new_part) >= 3 and len(history) >= 3:
+        for k in range(len(new_part) - 2):
+            run = new_part[k:k + 3]
+            if len(set(run)) >= 3 and any(history[i:i + 3] == run for i in range(len(history) - 2)):
+                return None
+    return rid, kind, overlap
+
+
+def _append_native_rows(store, rid, kind, page, pid, ws1, overlap, *, is_reanchor=False):
+    """Atomically append verified native Cocoa visible rows after `max(position)` with a `'saved'`
+    snapshot + `capture_links` (linking overlapping anchor rows so `verified_natural()` passes cleanly).
+    When `is_reanchor=True` (cold 0-overlap baseline), NEVER queues pre-existing rows into `native_ingest_queue`!"""
+    db = store.db
+    title, rows = page
+    vis_full = [r for r in rows if r[1] in ('self', 'other')]
+    if not vis_full or overlap >= len(vis_full):
+        return 'up_to_date'
+    # Require independent AX bottom proof before writing!
+    ib = independent_bottom_probe(expected_room_title=title)
+    if not ib.get('independent_bottom_evidence') or str(ib.get('room') or '').strip() != str(title or '').strip():
+        return 'waiting_bottom'
+    if ib.get('jump_hint') or (ib.get('has_content_geometry') and ib.get('at_bottom_geometry') is False):
+        return 'waiting_bottom'
+
+    # Resolve authors before entering write transaction
+    self_row = db.execute(
+        "SELECT id FROM identities WHERE room=? AND (person=1 OR sender_type='self') ORDER BY id LIMIT 1",
+        (int(rid),),
+    ).fetchone()
+    self_aid = int(self_row[0]) if self_row else None
+    dm_peer_aid = None
+    if kind == 'direct':
+        import personal_rules as dm
+        rule = dm.get(db, rid)
+        if not rule or not rule.get('author'):
+            return 'unverified_speaker'
+        dm_peer_aid = int(rule['author'])
+
+    new_slice = vis_full[overlap:]
+    resolved_authors = []
+    for r in new_slice:
+        if r[1] == 'self':
+            if self_aid is None:
+                return 'unverified_speaker'
+            resolved_authors.append(self_aid)
+        else:
+            if kind == 'direct':
+                resolved_authors.append(dm_peer_aid)
+            else:
+                aid = _resolve_native_group_speaker(db, rid, r[2])
+                if aid is None:
+                    return 'unverified_speaker'
+                resolved_authors.append(aid)
+
+    hist_full = _native_visible_history(db, rid, limit=100)
+    if overlap > 0:
+        if len(hist_full) < overlap or [(r[2], r[3]) for r in hist_full[-overlap:]] != [(r[1], r[3]) for r in vis_full[:overlap]]:
+            return 'page_changed'
+    anchor_events = hist_full[-overlap:] if overlap > 0 else []
+
+    from sync import digest_rows
+    now_ts = time.time()
+    base_dig = digest_rows(rows)
+    dig = base_dig
+    if db.execute("SELECT 1 FROM snapshots WHERE room=? AND digest=?", (int(rid), dig)).fetchone():
+        dig = hashlib.sha256(f"{base_dig}:{now_ts:.6f}".encode()).hexdigest()
+
+    new_other_ids = []
+    new_other_details = []
+    new_all_ids = []
+    import native_reply as _nr_q
+    if not is_reanchor:
+        _nr_q.install_ingest_queue(db)
+    try:
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            cur_max_pos = db.execute("SELECT coalesce(max(position), -1) FROM events WHERE room=?", (int(rid),)).fetchone()[0]
+            next_pos = int(cur_max_pos) + 1
+            snap_note = 'native_authorized_reanchor' if is_reanchor else 'native_authorized_append'
+            snap_id = db.execute(
+                "INSERT INTO snapshots(room, digest, batch, source, status, resolved_at, note) VALUES(?,?,?,?, 'saved', datetime('now'), ?)",
+                (int(rid), dig, json.dumps(rows, ensure_ascii=False), 'history', snap_note),
+            ).lastrowid
+            row_idx = 0
+            for a_ev in anchor_events:
+                db.execute(
+                    "INSERT OR IGNORE INTO capture_links(snapshot_id, event_id, row_index, method) VALUES(?,?,?,?)",
+                    (int(snap_id), int(a_ev[0]), row_idx, 'native_anchor'),
+                )
+                row_idx += 1
+            for r, aid in zip(new_slice, resolved_authors):
+                direction, body, stamp = r[1], str(r[3] or ''), r[4]
+                eid = db.execute(
+                    """INSERT INTO events(room, author, direction, body, raw_body, sent_at, captured_at, position, source, message_key, eligible)
+                       VALUES(?,?,?,?,?,?,datetime('now'),?,'snapshot',NULL,0)""",
+                    (int(rid), int(aid), direction, body, body, stamp, next_pos),
+                ).lastrowid
+                db.execute(
+                    "UPDATE events SET message_key=? WHERE id=? AND room=?",
+                    (f'local-ax:{int(rid)}:{int(eid)}', int(eid), int(rid)),
+                )
+                db.execute(
+                    "INSERT OR IGNORE INTO capture_links(snapshot_id, event_id, row_index, method) VALUES(?,?,?,?)",
+                    (int(snap_id), int(eid), row_idx, 'native_reanchor' if is_reanchor else 'native_append'),
+                )
+                new_all_ids.append(int(eid))
+                if direction == 'other':
+                    new_other_ids.append(int(eid))
+                    new_other_details.append((int(eid), int(aid), body))
+                next_pos += 1
+                row_idx += 1
+            # P0-01 (Build 4071): Atomic single-transaction durability! Never swallow queue write errors;
+            # any sqlite3.Error here rolls back snapshots/events/capture_links cleanly as one unit.
+            if (not is_reanchor) and new_other_ids and 1 <= len(new_all_ids) <= 10:
+                _nr_q.record_live_ingest(
+                    db, int(rid), new_other_ids,
+                    dingtalk_pid=pid, window_number=int(ws1.get('number') or 0),
+                    source_kind='live_native_new', captured_at_ts=now_ts,
+                )
+    except sqlite3.Error:
+        return 'queue_write_failed'
+    if (not is_reanchor) and kind == 'group' and any('\ufffc' in b for _, _, b in new_other_details):
+        try:
+            import group_rules as _gr_m
+            _gr_m.resolve_native_group_mentions(db, int(rid), title, new_other_details, pid=pid)
+        except Exception:
+            pass
+    try:
+        import contacts as _ct
+        _ct.rebuild_message_relations(db, room_id=int(rid))
+    except Exception:
+        pass
+    try:
+        store.t.bump_history_version()
+    except Exception:
+        pass
+    return 'reanchored' if is_reanchor else 'stored'
+
+
+def native_history_guard(db,page,pid):
+    if not isinstance(pid,int) or pid<=0:return None
+    acct=resolve_real_account_evidence(db,observed_dingtalk_pid=pid,window_readable=True)
+    if not acct.get('live_account_verified') or acct.get('account_id')!='default':return None
+    binding=json.loads(db.execute("select value from sync_state where key='verified_account_binding'").fetchone()[0])
+    if binding.get('dingtalk_pid')!=pid:return None
+    info=native_overlap_info(db,page)
+    rid=info.get('native_matched_room_id')
+    if not rid:return None
+    target=db.execute(
+        "select kind from conversations where id=? and kind in ('direct','group') and platform='dingtalk' and account_id='default'",
+        (rid,),
+    ).fetchone()
+    if not target:return None
+    if target[0]=='group':
+        # Group chats strictly require explicit group_auto_rules opt-in.
+        has_grule=bool(
+            db.execute("SELECT 1 FROM sqlite_master WHERE name='group_auto_rules'").fetchone()
+            and db.execute("SELECT 1 FROM group_auto_rules WHERE room=? AND mode IN ('at_auto','all_auto','draft','listen')", (rid,)).fetchone()
+        )
+        if not has_grule:
+            return None
+    return rid,info['native_overlap']
+
+
+def save_native_history(root,page,meta,pid,*,allow_authorized_fallback=False):
+    # History storage + durable P0-04 live-ingest journaling (never sends or grants authority).
+    if meta.get('reader_path')!='native_table' or not meta.get('read_only'):return 'unverified_reader'
+    ws1=window_state()
+    if not pid or ws1.get('dingtalk_pid')!=pid:return 'process_changed'
+    m2={}
+    if (read(m2,allow_native=True)!=page or m2.get('reader_path')!='native_table'
+            or not m2.get('read_only') or window_state().get('dingtalk_pid')!=pid):return 'page_changed'
+    store=Store(root,PROFILE)
+    try:
+        checked=native_history_guard(store.db,page,pid)
+        if not checked:
+            if not allow_authorized_fallback:
+                return 'unverified_history'
+            fb=native_authorized_fallback(store.db,page,m2,pid)
+            if not fb:
+                return 'unverified_history'
+            rid_fb,kind_fb,ov_fb=fb
+            return _append_native_rows(store,rid_fb,kind_fb,page,pid,ws1,ov_fb,is_reanchor=(ov_fb==0))
+        rid,n=checked
+        vis_count=sum(r[1] in ('self','other') for r in page[1])
+        if n==vis_count:return 'up_to_date'
+        # If context_events has trailing non-text media/orphan rows after our matched text tail (e.g. [表情] in Room 4),
+        # or for group chats with native AX speaker names, use atomic verified native append directly!
+        hist_vis=_native_visible_history(store.db,rid,limit=100)
+        cinfo=store.db.execute("SELECT kind FROM conversations WHERE id=?", (rid,)).fetchone()
+        rkind=cinfo[0] if cinfo else 'direct'
+        raw_tail_pos=store.db.execute("SELECT max(position) FROM context_events WHERE room=? AND position IS NOT NULL",(rid,)).fetchone()[0]
+        has_nontext_tail=bool(hist_vis and raw_tail_pos is not None and int(raw_tail_pos)>int(hist_vis[-1][1]))
+        if has_nontext_tail or rkind=='group':
+            if native_authorized_fallback(store.db,page,m2,pid):
+                return _append_native_rows(store,rid,rkind,page,pid,ws1,n,is_reanchor=False)
+        pre=store.db.execute(
+            "SELECT coalesce(max(id),0), max(position) FROM context_events WHERE room=? AND position IS NOT NULL",
+            (rid,),
+        ).fetchone()
+        pre_max_id=int(pre[0] or 0) if pre else 0
+        pre_max_pos=int(pre[1]) if (pre and pre[1] is not None) else -1
+        # P0-01 (Build 4071): Ensure queue table exists BEFORE the ingest transaction, then execute
+        # `record_live_ingest()` INSIDE `Timeline.ingest()`'s single `BEGIN IMMEDIATE` transaction via
+        # `post_ingest_hook`. Any sqlite3.Error rolls back BOTH event persistence AND queue write atomically
+        # so messages are NEVER half-saved without a durable reply task!
+        import native_reply as _nr_q
+        _nr_q.install_ingest_queue(store.db)
+        _hook_state = {'overlap_ok': False}
+        def _atomic_ingest_queue_hook(tx_db, ingested_rid, _result):
+            if ingested_rid != rid:
+                return
+            after_tx = native_overlap_info(tx_db, page)
+            if after_tx.get('native_overlap') != vis_count:
+                return
+            _hook_state['overlap_ok'] = True
+            if pre_max_id > 0 and pre_max_pos >= 0 and meta.get('native_bottom') and m2.get('native_bottom'):
+                new_rows = tx_db.execute(
+                    "SELECT id, position, direction FROM context_events WHERE room=? AND id>? AND position>? ORDER BY position ASC, id ASC",
+                    (rid, pre_max_id, pre_max_pos),
+                ).fetchall()
+                if 1 <= len(new_rows) <= 10 and new_rows[0][1] == pre_max_pos + 1 and all(
+                    b[1] == a[1] + 1 for a, b in zip(new_rows, new_rows[1:])
+                ):
+                    new_other_ids = [int(r[0]) for r in new_rows if r[2] == 'other']
+                    if new_other_ids:
+                        _nr_q.record_live_ingest(
+                            tx_db, rid, new_other_ids,
+                            dingtalk_pid=pid, window_number=int(ws1.get('number') or 0),
+                            source_kind='live_native_new', captured_at_ts=time.time(),
+                        )
+        try:
+            store.put(page[0],page[1],mode='history',evidence=m2.get('sender_evidence'),
+                      room_meta=m2.get('room_meta'),expected_room_id=rid,
+                      post_ingest_hook=_atomic_ingest_queue_hook)
+        except sqlite3.Error:
+            return 'queue_write_failed'
+        if store.last_room_id!=rid:return 'room_changed'
+        if not _hook_state['overlap_ok']:
+            after=native_overlap_info(store.db,page)
+            if after.get('native_overlap')!=vis_count:
+                return 'pending'
+        return 'stored'
+    finally:
+        store.close()
+
+
+def read(metadata=None, *, allow_native=False):
+    try:
+        cmd=[str(HERE/'passive_reader')]
+        if allow_native and metadata is not None:
+            cmd.append('--native-readonly')
+        p=subprocess.run(cmd,capture_output=True,timeout=15)
     except subprocess.TimeoutExpired:
         raise ReaderError('reader_timeout')
     except OSError as e:
@@ -478,13 +1287,13 @@ def window_state():
 
 # ---------- 同步缺口：按会话独立记录，只在有证据时结束 ----------
 def _gap_db():
-    con=sqlite3.connect(str(db_path('个人')),timeout=2)
+    con=sqlite3.connect(str(db_path(PROFILE)),timeout=2)
     con.execute('pragma busy_timeout=2000')
     con.execute('create table if not exists sync_gaps(id integer primary key,room integer,room_hash text,started_at real not null,last_trusted_position integer,last_trusted_event_id integer,last_trusted_key text,state text not null default \'open\',reason text,evidence text,resolved_at real,updated_at real)')
     return con
 
 def open_gap(room_title,reason,verified_id=None):
-    if not db_path('个人').is_file():return
+    if not db_path(PROFILE).is_file():return
     try:
         con=_gap_db()
     except sqlite3.Error:return
@@ -512,7 +1321,7 @@ def open_gap(room_title,reason,verified_id=None):
 
 def active_gap_count():
     try:
-        con=sqlite3.connect('file:'+str(db_path('个人'))+'?mode=ro',uri=True,timeout=1)
+        con=sqlite3.connect('file:'+str(db_path(PROFILE))+'?mode=ro',uri=True,timeout=1)
         try:
             if not con.execute("select 1 from sqlite_master where type='table' and name='sync_gaps'").fetchone():return 0
             return con.execute("select count(*) from sync_gaps where state not in ('resolved')").fetchone()[0]
@@ -597,7 +1406,24 @@ def evaluate_gaps(db,room_title,rows,room_id,pending_relevant,changed,new_ids):
                     else:
                         anchor_kind='duplicate_body_ambiguous'
                 else:
-                    anchor_kind='no_unique_overlap_anchor'
+                    # P1-01 (Build 4071): If `teid` is a non-text media placeholder ([表情]/[图片])
+                    # not rendered by Native Cocoa AXTextArea, verify whether `rows` uniquely matches
+                    # the immediately preceding visible text anchor with ZERO real text rows after it.
+                    if _is_native_nontext_row(ev[1], message_key=ev[3], has_links=True):
+                        vis_h = _native_visible_history(db, room_id, limit=30)
+                        if vis_h and vis_h[-1][1] < ev[4] and _has_only_nontext_after(db, room_id, vis_h[-1][1]):
+                            prev_ev = vis_h[-1]
+                            p_key, p_dir, p_body_n = prev_ev[5], prev_ev[2], norm(prev_ev[3])
+                            p_hits = [
+                                (i, 'key' if (p_key and r[0] == p_key) else 'body_dir')
+                                for i, r in msg_rows
+                                if (p_key and r[0] and r[0] == p_key) or (norm(r[3]) == p_body_n and r[1] == p_dir)
+                            ]
+                            if len(p_hits) == 1:
+                                anchor = True
+                                anchor_kind = 'native_text_anchor_before_nontext_tail'
+                    if not anchor:
+                        anchor_kind='no_unique_overlap_anchor'
         elif not rows:
             anchor_kind='no_rows'
         else:
@@ -1041,6 +1867,36 @@ def run_notification_background_hook(db, health_dict, force=False, min_interval_
         return health_dict['notification_bg_status']
 
 
+def run_multi_contact_followup_tick(db, health_dict, *, now_ts=None, min_interval_sec=5.0):
+    """Phase 6 P0-02/P0-03: per-contact non-blocking follow-up.
+
+    Starts bounded per-room GPT draft workers and dispatches pending review cards
+    for ALL rooms, independent of which chat is currently active in DingTalk.
+    Never switches rooms, never blocks on one contact's analysis or human review.
+    """
+    ts = float(now_ts if now_ts is not None else time.time())
+    if ts - float(health_dict.get('_last_multi_contact_followup_at') or 0.0) < float(min_interval_sec):
+        return health_dict.get('multi_contact_followup_status')
+    health_dict['_last_multi_contact_followup_at'] = ts
+    rep = {'ok': True, 'tick_at': round(ts, 1), 'started_workers': 0, 'review_cards': 0}
+    try:
+        import inbox_pipeline as _inb
+        before = getattr(_inb, '_worker', None)
+        _inb.start_worker(db)
+        if getattr(_inb, '_worker', None) is not before:
+            rep['started_workers'] = 1
+    except Exception as exc:
+        rep['worker_error'] = type(exc).__name__
+    try:
+        import autopilot as _ap
+        if not db.in_transaction:
+            rep['review_cards'] = int(_ap.dispatch_new_review_popups(db, health_dict) or 0)
+    except Exception as exc:
+        rep['review_error'] = type(exc).__name__
+    health_dict['multi_contact_followup_status'] = rep
+    return rep
+
+
 def run_foreground_capture_hook(db, health_dict, *, store=None, force=False, min_interval_sec=10.0, now_ts=None):
     """Authorized A+B hook: Channel A notification candidates may trigger a strictly guarded
     short-lived foreground full-body read with full restore. OFF unless the user explicitly
@@ -1223,6 +2079,12 @@ def run_background_ops_hook(db, health_dict, *, store=None, origin_room_title=''
                 except Exception as exc:
                     db.rollback()
                     rep['autopilot_heal'] = 'blocked:' + type(exc).__name__
+                finally:
+                    if db.in_transaction:
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
             if not db.in_transaction and scoped_reply.active(db):
                 try:
                     _allow_fg = bool(
@@ -1245,6 +2107,7 @@ def run_background_ops_hook(db, health_dict, *, store=None, origin_room_title=''
                         db.rollback()
                         rep['baseline_check']='unavailable:'+type(exc).__name__
         health_dict['_last_bgops_tick_at'] = ts
+        health_dict['background_ops_status'] = rep
         return rep
     except Exception as _be:
         health_dict['_last_bgops_tick_at'] = ts
@@ -1293,7 +2156,7 @@ def pending_relevant(db,room_id):
 
 def load_persisted_stats():
     try:
-        con=sqlite3.connect('file:'+str(db_path('个人'))+'?mode=ro',uri=True,timeout=1)
+        con=sqlite3.connect('file:'+str(db_path(PROFILE))+'?mode=ro',uri=True,timeout=1)
         try:
             r=con.execute("select value from sync_state where key='runtime_stats'").fetchone()
             return json.loads(r[0]) if r and r[0] else {}
@@ -1374,6 +2237,59 @@ def recheck_before_sidebar(db,h,room,page,cursor,is_scrolling):
     return recheck_visible_batch(db,{**h,**bottom},room,live_rows=rows)
 
 
+def try_keyed_tail_bootstrap(store, h, room_title, rows, metadata, *, is_scrolling=False, independent_bottom=None):
+    """P0 (逻辑增量 4060): Evidence-gated keyed-tail bootstrap for legacy keyless rooms.
+
+    When a verified room's DB history has zero structured message_key anchors and its
+    visible tail carries genuine AX DOM message keys obstructed by unanchored pending
+    batches, append the uniquely chained pending keyed suffix after max(position).
+    Never fabricates bottom trust, never rewrites legacy rows, never marks old visible
+    rows as live-eligible for auto-reply.
+    """
+    rid = h.get('active_room_id')
+    if (not h.get('session_verified') or not h.get('live_account_verified')
+            or h.get('account_id') != 'default' or rid is None):
+        return {'ok': False, 'reason': 'verification_gate'}
+    if not h.get('window_bound') or h.get('chat_window_count') != 1:
+        return {'ok': False, 'reason': 'window_gate'}
+    if h.get('window_mode_7') not in ('foreground_visible', 'background_visible', 'background_occluded'):
+        return {'ok': False, 'reason': 'window_mode_gate'}
+    if is_scrolling or h.get('user_typing') or h.get('ime_composing'):
+        return {'ok': False, 'reason': 'user_activity_gate'}
+    cursor = metadata.get('scroll_cursor')
+    try:
+        sc = float(cursor) if cursor is not None else None
+    except (ValueError, TypeError):
+        sc = None
+    if sc is not None and sc < 0.92:
+        return {'ok': False, 'reason': 'scrolled_up_history_browse'}
+    if any(('回到最新消息' in str(r[3] or '')) or ('回到底部' in str(r[3] or '')) for r in rows if len(r) >= 4):
+        return {'ok': False, 'reason': 'jump_to_bottom_hint_visible'}
+    # P0-02 (4062): appending keyed rows requires genuine room-bound independent AX bottom evidence.
+    if independent_bottom is None:
+        independent_bottom = independent_bottom_probe(expected_room_title=room_title)
+    _ib = independent_bottom if isinstance(independent_bottom, dict) else {}
+    _ib_ok = bool(_ib.get('independent_bottom_evidence')) and not _ib.get('jump_hint') and not (
+        _ib.get('has_content_geometry') and _ib.get('at_bottom_geometry') is False)
+    _ib_room = str(_ib.get('room') or '').strip()
+    if not _ib_ok or not _ib_room or _ib_room != str(room_title or '').strip():
+        return {'ok': False, 'reason': 'no_independent_bottom_evidence'}
+    ws = window_state()
+    if not ws.get('ok') or ws.get('dingtalk_pid') != h.get('dingtalk_pid') or ws.get('window_bound', True) is False:
+        return {'ok': False, 'reason': 'window_probe_mismatch'}
+    before = verify_visible_chat_bottom(store.db, rid, rows, scroll_cursor=sc,
+                                       is_scrolling=is_scrolling, independent_bottom=independent_bottom)
+    if before['bottom_evidence_trusted'] and independent_bottom is not None:
+        return {'ok': False, 'reason': 'already_trusted'}
+    try:
+        return store.t.bootstrap_keyed_tail(
+            rid, room_title, rows, evidence=metadata.get('sender_evidence'),
+            live_confirmed=True, at_bottom=True,
+        )
+    except (sqlite3.Error, ValueError, TypeError) as exc:
+        return {'ok': False, 'reason': 'bootstrap_error_' + type(exc).__name__}
+
+
 def continue_suffix(db,h,pending,room,previous,new_ids,fresh,now):
     """Extend only a still-unconsumed live suffix on the same bound window."""
     import draft_session
@@ -1409,7 +2325,7 @@ def main():
     now=time.time()
     persisted=load_persisted_stats()
     import conversation_guard
-    h=dict(code_build_version=auto_sync.CODE_BUILD_VERSION,conversation_rule_revision=conversation_guard.REVISION,review_handoff_version=1,
+    h=dict(code_build_version=auto_sync.CODE_BUILD_VERSION,logic_build_version=BV_RT.LOGIC_BUILD_VERSION,loaded_source_fingerprint=BV_RT.LOADED_SOURCE_FINGERPRINT,conversation_rule_revision=conversation_guard.REVISION,review_handoff_version=1,
         badge_rule_revision=auto_sync.BADGE_RULE_REVISION,silent_extra_windows_wired=True,
            _highlight_only_window=prior_highlight_guard(STATE),
            **prior_flat_retry_state(STATE),
@@ -1438,7 +2354,7 @@ def main():
         tmp.replace(STATE)
         # 同步在数据库目录发布同内容状态文件，供工作台读取，避免访问文档目录触发系统授权弹窗
         try:
-            pub=db_path('个人').parent/'.sync-health'
+            pub=db_path(PROFILE).parent/'.sync-health'
             if pub.parent.is_dir():
                 ptmp=pub.with_suffix('.tmp')
                 ptmp.write_text(payload)
@@ -1448,7 +2364,32 @@ def main():
             pass
     READ_FAIL_REASONS={'accessibility_not_trusted','window_or_session_unverified','window_too_small','reader_timeout',
                        'invalid_reader_output','no_rows_in_window','session_unverified','reader_generic_failure','bad_arguments'}|WINDOW_REASONS
+    def _try_recover_minimized_window(h):
+        """Phase 6 P0-01: restore a minimized DingTalk window under explicit idle/foreground_assisted
+        guards, so reading & pending replies resume instead of failing forever."""
+        try:
+            import window_recovery as _wr
+            now = time.time()
+            if now - float(h.get('_last_window_recovery_attempt_at') or 0) < 20.0:
+                return False
+            h['_last_window_recovery_attempt_at'] = now
+            if not h.get('storage_ok') or not DB_PATH.is_file():
+                return False
+            con = sqlite3.connect(DB_PATH.as_uri() + '?mode=rw', uri=True, timeout=1.5)
+            try:
+                con.execute('PRAGMA foreign_keys=ON')
+                rep = _wr.attempt_restore(con, health=h)
+            finally:
+                con.close()
+            return bool(rep.get('ok'))
+        except Exception:
+            return False
+
     def fail(reason,code,detail):
+        if reason == 'window_minimized' and _try_recover_minimized_window(h):
+            h['_force_bottom_reverify'] = True
+            write(state='window_recovered',error=None,detail=None,exit_code=None,failures=0)
+            return 0.0
         h['failures']+=1
         backoff=min(30,h['poll_interval']*min(h['failures'],15))
         if reason=='accessibility_not_trusted':
@@ -1491,10 +2432,11 @@ def main():
         # keep independent notification banner polling alive AND advance any active countdown cancellation!
         if h.get('storage_ok') and DB_PATH.is_file():
             try:
-                s_bg = Store(ROOT, '个人')
+                s_bg = Store(ROOT, PROFILE)
                 try:
                     run_real_send_startup_once(s_bg.db, h)
                     run_notification_background_hook(s_bg.db, h, force=False, min_interval_sec=2.0)
+                    run_multi_contact_followup_tick(s_bg.db, h)
                     if reason=='incomplete_bubble':
                         # Keep discovering sidebar hints, without validating the previous chat's tail.
                         payload=session_probe()
@@ -1547,7 +2489,8 @@ def main():
     last=None;last_good_room=None;last_scope=None;last_rid=None;last_static_db=0.0;last_global_merge=0.0
     last_db_verify=0.0;last_window_check=0.0;last_discovery=0.0;last_compat=0.0
     last_window_state=None;last_discovery_ok=False;overlap_tries=0;next_overlap_retry=0.0
-    DB_PATH=db_path('个人')
+    DB_PATH=db_path(PROFILE)
+    native_baseline=None
     while not STOP.exists():
         h['poll_ticks']=h.get('poll_ticks',0)+1
         try:
@@ -1581,12 +2524,30 @@ def main():
                         h['offline_queue_count']=offline_queue_count()
                     raise ReaderError('db_identity_'+why,None,'数据库身份或完整性校验失败')
                 publish_path(DB_PATH);last_db_verify=time.time()
+                # Build 4055: Zero-cost network reachability tracking + automatic reconnect recovery trigger
+                try:
+                    net_chk = _dbr.check_network_reachable()
+                    if net_chk.get('reachable') is False:
+                        h['network_reachable'] = False
+                        if not h.get('_network_offline_at'):
+                            h['_network_offline_at'] = time.time()
+                    elif net_chk.get('reachable') is True:
+                        h['network_reachable'] = True
+                except Exception:
+                    pass
                 if time.time()-float(h.get('_last_online_backup_at') or 0)>=3600:
                     try:
+                        h['last_wal_checkpoint'] = _dbr.checkpoint_wal(DB_PATH, max_wal_bytes=2 * 1024 * 1024, mode='PASSIVE')
                         bak_r = _dbr.run_periodic_online_backup(DB_PATH, min_interval_sec=3600.0, max_keep=12)
                         h['last_online_backup'] = bak_r
                         h['_last_online_backup_at'] = time.time()
                         _dbr.rotate_logs_and_cleanup_tmp(HERE)
+                    except Exception:
+                        pass
+                elif time.time() - float(h.get('_last_wal_check_at') or 0) >= 600:
+                    try:
+                        h['last_wal_checkpoint'] = _dbr.checkpoint_wal(DB_PATH, max_wal_bytes=2 * 1024 * 1024, mode='PASSIVE')
+                        h['_last_wal_check_at'] = time.time()
                     except Exception:
                         pass
                 if NW is not None:
@@ -1598,6 +2559,9 @@ def main():
                         if h.get('_storage_disconnected_at'):
                             _dbr.record_disconnect_window(_ms.db, h['_storage_disconnected_at'], time.time())
                             h['_storage_disconnected_at'] = None
+                        if h.get('_network_offline_at') and h.get('network_reachable') is True:
+                            _dbr.record_network_reconnect(_ms.db, h['_network_offline_at'], time.time())
+                            h['_network_offline_at'] = None
                         run_real_send_startup_once(_ms.db, h)
                         try:
                             import draft_session as _ds
@@ -1619,6 +2583,13 @@ def main():
                 h['window_probe_ts']=time.time()
                 if ws_obj.get('dingtalk_pid'):
                     h['dingtalk_pid']=int(ws_obj['dingtalk_pid'])
+                elif ws_obj.get('state')=='app_not_running' or ws_obj.get('window_mode_7')=='app_not_running':
+                    h['dingtalk_pid']=None
+                    try:
+                        import native_multiroom as _nmr_rst
+                        _nmr_rst.reset_state()
+                    except Exception:
+                        pass
                 h['window_state']=ws_obj.get('state')
                 h['window_mode_7']=ws_obj.get('window_mode_7') or ws_obj.get('state')
                 h['window_active']=ws_obj.get('active')
@@ -1645,7 +2616,8 @@ def main():
                 h['window_bounds']=None if not ws_obj.get('w') else [ws_obj.get('x'),ws_obj.get('y'),ws_obj.get('w'),ws_obj.get('h')]
 
             _cd_active = int((h.get('execution_bg_status') or {}).get('countdown_waiting') or 0) > 0
-            if time.time()-last_window_check>=(1.0 if _cd_active else 5.0):
+            _prev_fail_probe = h['failures'] > 0 or h.get('state') in ('app_not_running', 'window_not_found', 'non_chat_page', 'window_minimized', 'other_space', 'app_hidden')
+            if _prev_fail_probe or h.get('_force_bottom_reverify') or time.time()-last_window_check>=(1.0 if _cd_active else 5.0):
                 ws=window_state()
                 _apply_window_probe(ws)
                 last_window_state=ws.get('state')
@@ -1656,7 +2628,7 @@ def main():
                 h['bottom_evidence_trusted']=False
                 if h.get('storage_ok') and int((h.get('execution_bg_status') or {}).get('countdown_waiting') or 0) > 0:
                     try:
-                        s_sc = Store(ROOT, '个人')
+                        s_sc = Store(ROOT, PROFILE)
                         try:
                             run_execution_background_hook(s_sc.db, h, force=True, min_interval_sec=0.0)
                         finally:
@@ -1665,12 +2637,233 @@ def main():
                         pass
                 write()
                 nap(.5);continue
-            prev_failed=h['failures']>0 or h['state'] in ('retry','permission_missing','storage_unavailable','write_failed') or h['state'] in WINDOW_REASONS
+            prev_failed=h['failures']>0 or h['state'] in ('retry','permission_missing','storage_unavailable','write_failed','window_recovered') or h['state'] in WINDOW_REASONS
             metadata={}
-            page=read(metadata)
+            page=read(metadata,allow_native=True)
+            if metadata.get('reader_path')=='native_table':
+                # P0-02: Stage native probe into a working copy (`work_h`) and only publish an
+                # atomic verified snapshot once full verification succeeds — NEVER clobber the
+                # live published `h` with transient `account_verified=False` mid-send!
+                # Genuine account/PID/window/room failures still fail-closed immediately.
+                last=last_good_room=last_scope=last_rid=None
+                deferred_suffix=None
+                _nt_now=time.time()
+                _nt_prev_snap=h.get('verified_snapshot') if isinstance(h.get('verified_snapshot'), dict) else None
+                work_h=dict(h)
+                work_h.update(
+                    reader_path='native_table',
+                    native_visible_rows=sum(r[1] in ('self','other') for r in page[1]),
+                    session_verified=False,active_room_id=None,account_verified=False,live_account_verified=False,
+                    window_bound=False,bottom_evidence_trusted=False,input_box_verified=False,
+                    input_box_empty=False,input_box_not_empty=False,_force_bottom_reverify=True,
+                    account_evidence_source='native_read_only',native_overlap=0,
+                    native_history_status='not_verified',native_account_confirmed=False,
+                    native_reply_status='history_only',
+                )
+                work_h.pop('native_matched_room_id',None)
+                work_h.pop('transient_probe_status',None)
+                _nt_pid=work_h.get('dingtalk_pid')
+                _nt_ok=None
+                _nt_acct={}
+                _nt_fb=None
+                if DB_PATH.is_file() and work_h.get('storage_ok') and _nt_pid and work_h.get('window_count')==1:
+                    _nt_conn=sqlite3.connect(DB_PATH.as_uri()+'?mode=ro',uri=True,timeout=2)
+                    try:
+                        _nt_conn.execute('pragma query_only=on')
+                        _nt_acct=resolve_real_account_evidence(_nt_conn,observed_dingtalk_pid=_nt_pid,window_readable=True)
+                    finally:
+                        _nt_conn.close()
+                    # Auto-reverify same DingTalk account after app restart using multi-factor public UI proof!
+                    if (_nt_acct.get('account_evidence_source')=='account_reconfirm_required_after_app_restart'
+                            and _nt_acct.get('historical_account_binding_valid')
+                            and time.time()-float(h.get('_last_restart_reverify_at') or 0)>=3.0):
+                        h['_last_restart_reverify_at']=time.time()
+                        try:
+                            _rv_store=Store(ROOT,PROFILE)
+                            try:
+                                _rv_res=try_auto_reverify_after_restart(_rv_store.db, int(_nt_pid), page=page)
+                                work_h['restart_reverify_status']=_rv_res
+                            finally:
+                                _rv_store.close()
+                        except Exception as _rv_exc:
+                            work_h['restart_reverify_status']={'ok':False,'reason':'exc:'+type(_rv_exc).__name__}
+                    _nt_conn=sqlite3.connect(DB_PATH.as_uri()+'?mode=ro',uri=True,timeout=2)
+                    try:
+                        _nt_conn.execute('pragma query_only=on')
+                        _nt_acct=resolve_real_account_evidence(_nt_conn,observed_dingtalk_pid=_nt_pid,window_readable=True)
+                        work_h['account_evidence_source']=_nt_acct.get('account_evidence_source','native_read_only')
+                        work_h.update(native_overlap_info(_nt_conn,page))
+                        _nt_ok=native_history_guard(_nt_conn,page,_nt_pid)
+                        if not _nt_ok and not scrolling():
+                            _nt_fb=native_authorized_fallback(_nt_conn,page,metadata,_nt_pid)
+                    finally:
+                        _nt_conn.close()
+                if _nt_ok:
+                    work_h['native_account_confirmed']=True
+                    if _nt_ok[1]==work_h['native_visible_rows']:
+                        work_h['native_history_status']='up_to_date'
+                    elif not scrolling():
+                        work_h['native_history_status']=save_native_history(ROOT,page,metadata,_nt_pid)
+                        if work_h['native_history_status']=='stored':
+                            work_h['native_last_store_at']=time.time()
+                elif _nt_fb and not scrolling():
+                    work_h['native_account_confirmed']=True
+                    _fb_res=save_native_history(ROOT,page,metadata,_nt_pid,allow_authorized_fallback=True)
+                    work_h['native_history_status']=_fb_res
+                    if _fb_res in ('stored','reanchored'):
+                        if _fb_res=='stored':
+                            work_h['native_last_store_at']=time.time()
+                        else:
+                            # Cold baseline re-anchor NEVER back-replies to pre-existing messages!
+                            native_baseline=None
+                        _nt_conn2=sqlite3.connect(DB_PATH.as_uri()+'?mode=ro',uri=True,timeout=2)
+                        try:
+                            _nt_conn2.execute('pragma query_only=on')
+                            work_h.update(native_overlap_info(_nt_conn2,page))
+                            _nt_ok=native_history_guard(_nt_conn2,page,_nt_pid)
+                        finally:
+                            _nt_conn2.close()
+                if _nt_ok and work_h['native_history_status'] in ('stored','up_to_date','reanchored'):
+                    import native_reply
+                    _nt_store=Store(ROOT,PROFILE)
+                    try:
+                        if prev_failed:native_baseline=None
+                        native_baseline,work_h['native_reply_status']=native_reply.cycle(_nt_store,work_h,page,metadata,native_baseline)
+                    finally:
+                        _nt_store.close()
+                elif (_nt_ok and not prev_failed and native_baseline and work_h['native_history_status']=='page_changed'
+                      and native_baseline[:3]==(_nt_ok[0],_nt_pid,work_h.get('window_number'))
+                      and 0<=time.time()-native_baseline[3]<=15 and not scrolling()):
+                    work_h['native_reply_status']='recheck_page_changed'
+                else:
+                    native_baseline=None
+
+                _nt_status=str(work_h.get('native_reply_status') or '')
+                _nt_verified=bool(
+                    work_h.get('session_verified')
+                    and work_h.get('account_verified')
+                    and work_h.get('live_account_verified')
+                    and work_h.get('window_bound')
+                    and work_h.get('bottom_evidence_trusted')
+                    and work_h.get('active_room_id')
+                )
+                _TRANSIENT_REPLIES={
+                    'window_changed','waiting_bottom','waiting_window',
+                    'recheck_window_changed','recheck_waiting_bottom',
+                    'recheck_page_changed','recheck_unverified_tail','recheck_waiting_window',
+                }
+                _prev_snap_fresh=bool(
+                    _nt_prev_snap
+                    and 0 <= (_nt_now - float(_nt_prev_snap.get('captured_at') or 0)) <= 8.0
+                    and _nt_prev_snap.get('dingtalk_pid') == _nt_pid
+                    and _nt_prev_snap.get('window_number') == work_h.get('window_number')
+                    and (_nt_ok is not None and _nt_prev_snap.get('active_room_id') == _nt_ok[0])
+                    and _nt_acct.get('live_account_verified')
+                    and _nt_acct.get('account_id') == 'default'
+                    and work_h.get('storage_ok')
+                    and work_h.get('window_count') == 1
+                    and not scrolling()
+                )
+                if _nt_verified:
+                    _seq=int(h.get('snapshot_seq') or 0)+1
+                    _snap_ts=time.time()
+                    work_h['snapshot_seq']=_seq
+                    work_h['compatibility_state']='compatible'
+                    work_h['compatibility_caps']={
+                        'chat_body': 'native_table',
+                        'input_box': ('ok' if work_h.get('input_box_verified') else 'unknown'),
+                        'sender_names': 'native_ax',
+                        'session_list': 'native_sidebar',
+                        'window_state': str(work_h.get('window_mode_7') or work_h.get('window_state') or 'visible'),
+                    }
+                    work_h['verified_snapshot']={
+                        'snapshot_seq': _seq,
+                        'captured_at': _snap_ts,
+                        'account_id': work_h.get('account_id'),
+                        'account_verified': True,
+                        'live_account_verified': True,
+                        'account_evidence_source': work_h.get('account_evidence_source'),
+                        'dingtalk_pid': work_h.get('dingtalk_pid'),
+                        'window_number': work_h.get('window_number'),
+                        'active_room_id': work_h.get('active_room_id'),
+                        'visible_tail_event_id': work_h.get('visible_tail_event_id'),
+                        'latest_db_event_id': work_h.get('latest_db_event_id'),
+                        'bottom_evidence_trusted': True,
+                        'session_verified': True,
+                        'window_bound': True,
+                        'chat_window_count': work_h.get('chat_window_count'),
+                        'window_count': work_h.get('window_count'),
+                        'window_mode_7': work_h.get('window_mode_7'),
+                        'reader_path': 'native_table',
+                        'input_box_verified': work_h.get('input_box_verified'),
+                        'input_box_empty': work_h.get('input_box_empty'),
+                        'input_state': work_h.get('input_state'),
+                    }
+                    work_h.pop('transient_probe_status', None)
+                    h.clear(); h.update(work_h)
+                    _pub_state='native_listening' if (native_baseline and not _nt_status.startswith('recheck_')) else 'native_history'
+                elif _nt_status in _TRANSIENT_REPLIES and _prev_snap_fresh:
+                    # Preserve last verified atomic snapshot across brief composer-write / redraw ripples!
+                    h['transient_probe_status']=_nt_status
+                    h['native_reply_status']=_nt_status
+                    h['native_history_status']=work_h.get('native_history_status')
+                    h['native_visible_rows']=work_h.get('native_visible_rows')
+                    if work_h.get('native_last_store_at'):
+                        h['native_last_store_at']=work_h['native_last_store_at']
+                    if work_h.get('native_last_queue_check_at'):
+                        h['native_last_queue_check_at']=work_h['native_last_queue_check_at']
+                        h['native_last_queue_result']=work_h.get('native_last_queue_result')
+                        h['native_last_queue_tail']=work_h.get('native_last_queue_tail')
+                    _pub_state='native_listening'
+                else:
+                    # Genuine failure (account changed/expired, PID/window/room changed, or stale >8s): fail-closed!
+                    work_h['snapshot_seq']=int(h.get('snapshot_seq') or 0)+1
+                    work_h.pop('verified_snapshot', None)
+                    work_h['transient_probe_status']=_nt_status or 'unverified'
+                    h.clear(); h.update(work_h)
+                    _pub_state='native_history' if _nt_ok else 'native_read_only'
+                _mr_switched=False
+                if DB_PATH.is_file() and h.get('storage_ok') and _nt_pid and not scrolling():
+                    try:
+                        _mr_store=Store(ROOT,PROFILE)
+                        try:
+                            run_notification_background_hook(_mr_store.db, h, force=False, min_interval_sec=2.0)
+                            import native_multiroom as _nmr
+                            _mr_rep=_nmr.tick(
+                                _mr_store.db, h,
+                                active_room_id=h.get('active_room_id'),
+                                active_title=page[0],
+                                pid=_nt_pid,
+                            )
+                            h['native_multiroom_status']=_mr_rep
+                            _mr_switched=bool(_mr_rep.get('action') in ('switched','restored_origin'))
+                            # Keep public-UI account fingerprint fresh for zero-friction restart recovery!
+                            if _nt_verified and time.time()-float(h.get('_last_ui_fp_at') or 0)>=45.0:
+                                refresh_account_ui_fingerprint(_mr_store.db, int(_nt_pid), scan_data=_nmr.last_scan_data())
+                                h['_last_ui_fp_at']=time.time()
+                            # Cleanly resolve transient room-less read-pause gaps (app_not_running / non_chat_page)
+                            if _nt_verified and h.get('sync_gap_state')=='read_paused':
+                                with _mr_store.db:
+                                    _mr_store.db.execute(
+                                        "UPDATE sync_gaps SET state='resolved', resolved_at=?, updated_at=?, evidence='native_listening_recovered' WHERE room IS NULL AND state!='resolved'",
+                                        (time.time(), time.time()),
+                                    )
+                                h['sync_gap_state']='ok'; h['sync_gap_reason']=None; h['sync_gap_since']=None
+                        finally:
+                            _mr_store.close()
+                    except Exception as _mr_exc:
+                        h['native_multiroom_status']={'ok':False,'error':type(_mr_exc).__name__}
+                write(state=_pub_state,last_ok_read=time.time(),failures=0,error=None,detail=None,exit_code=None)
+                nap(0.35 if _mr_switched else 2);continue
+            native_baseline=None
+            h.pop('native_reply_status',None)
+            h['reader_path']='web'
+            for _nt_key in ('native_overlap','native_matched_room_id','native_visible_rows','native_account_confirmed','native_history_status'):
+                h.pop(_nt_key,None)
             read_at=time.time()
             if prev_failed:
                 h['recoveries']=h.get('recoveries',0)+1;h['last_recovery_at']=read_at
+                h['_force_bottom_reverify']=True
             h['last_ok_read']=read_at;h['session_verified']=True
             scope=json.dumps([metadata.get('room_meta'), metadata.get('sender_evidence')],sort_keys=True)
             changed=page!=last or scope!=last_scope or not h.get('active_room_id')
@@ -1680,16 +2873,18 @@ def main():
             has_waiting_dec = int((h.get('decision_bg_status') or {}).get('waiting_batch_count') or 0) > 0
             discovery_interval=sidebar_interval(h)
             sidebar_wake=h.get('_sidebar_wake_at',0)>last_discovery and passive_sidebar_ready(h)
-            due = sidebar_wake or should_run_static_page_tick(h, last_static_db) or time.time()-last_discovery>=discovery_interval
+            force_bottom = bool(h.get('_force_bottom_reverify'))
+            due = force_bottom or sidebar_wake or should_run_static_page_tick(h, last_static_db) or time.time()-last_discovery>=discovery_interval
             if not changed and not due and deferred_suffix is None:
                 # P0-08 (Build 4032) & P0-01/P0-02 (Build 4047): Keep notification polling, static-page zero-new
                 # batch re-verification, and baseline/GPT recovery active even on static chat pages!
                 if h.get('storage_ok') and DB_PATH.is_file() and (time.time()-float(h.get('_last_bgops_tick_at') or 0)>=5 or time.time()-float(h.get('_last_notif_tick_at') or 0)>=2):
                     try:
-                        _ns = Store(ROOT, '个人')
+                        _ns = Store(ROOT, PROFILE)
                         try:
                             run_real_send_startup_once(_ns.db, h)
                             run_notification_background_hook(_ns.db, h, force=False, min_interval_sec=2.0)
+                            run_multi_contact_followup_tick(_ns.db, h)
                             if h.get('active_room_id') and auto_sync.has_incomplete_batch(_ns.db, h['active_room_id'])[0]:
                                 if recheck_visible_batch(_ns.db, h, h['active_room_id'], live_rows=page[1]):
                                     h['last_badge_recheck'] = time.time()
@@ -1873,6 +3068,22 @@ def main():
                             return 'not_ai_enabled'
                         tail_id = int(new_event_ids[-1])
                         deadline = time.time() + 60.0
+                        # Phase 6 P0-02: when multiple contacts have pending work, yield the
+                        # single active chat promptly instead of blocking other rooms for 60s.
+                        try:
+                            other_pending = s.db.execute(
+                                """SELECT 1 FROM session_sync_tasks
+                                   WHERE room_id != ? AND task_state IN ('waiting_recheck','awaiting_open')
+                                     AND (unread > 0 OR coalesce(awaiting_new_event,0)=1)
+                                   UNION ALL
+                                   SELECT 1 FROM inbox_draft_jobs
+                                   WHERE room IS NOT ? AND status IN ('pending_analysis','waiting_batch','draft_ready')
+                                   LIMIT 1""",
+                                (room_id, room_id),
+                            ).fetchone()
+                        except Exception:
+                            other_pending = None
+                        effective_deadline = min(deadline, time.time() + 8.0) if other_pending else deadline
                         last_st = 'queued'
 
                         def _build_idle_room_h(return_rows=False):
@@ -1943,7 +3154,7 @@ def main():
                         _inb.start_worker(s.db)
 
                         _last_hb_refresh = time.time()
-                        while time.time() < deadline:
+                        while time.time() < effective_deadline:
                             active_now, _why = is_user_active_fn()
                             if active_now or STOP.exists():
                                 return 'user_active'
@@ -1987,7 +3198,7 @@ def main():
                                     pass
                                 if not autopilot.dispatch_new_review_popups(s.db, tmp_h or h):
                                     autopilot.refresh_review_popup(s.db, tmp_h or h, force_show=True)
-                                return 'manual_review_popup'
+                                return 'manual_review_notified_nonblocking'
                             if last_st == 'draft_ready':
                                 if is_auto:
                                     sr_res = 'no_tmp_h'
@@ -2046,23 +3257,24 @@ def main():
                                     # pre-fill composer WITHOUT sending -> pop up desktop review card -> keep chat open!
                                     try:
                                         with s.db:
-                                            s.db.execute(
-                                                "UPDATE inbox_draft_jobs SET status='manual_review' WHERE tail=? AND room=? AND status='draft_ready'",
+                                            changed=s.db.execute(
+                                                "UPDATE inbox_draft_jobs SET status='manual_review' WHERE tail=? AND room=? AND status='draft_ready' AND NOT EXISTS (SELECT 1 FROM ack_claims WHERE tail=inbox_draft_jobs.tail)",
                                                 (tail_id, room_id),
-                                            )
+                                            ).rowcount
+                                            if not changed:return 'claimed_or_state_changed'
                                             s.db.execute(
                                                 "INSERT OR IGNORE INTO inbox_review(tail,room,reason,opened) VALUES(?,?,?,?)",
                                                 (tail_id, room_id, 'review_draft', time.time()),
                                             )
-                                        import message_ledger as _ml_fb
-                                        _ml_fb.sync_from_inbox_job(s.db, tail_id, 'manual_review', reason='review_draft')
+                                            import message_ledger as _ml_fb
+                                            _ml_fb.sync_from_inbox_job(s.db, tail_id, 'manual_review', reason='review_draft')
                                         fb_h = _build_idle_room_h()
                                         import review_handoff as _rh_fb
                                         if fb_h:
                                             _rh_fb.tick(s.db, fb_h, suppress_notice=True)
                                         if not autopilot.dispatch_new_review_popups(s.db, fb_h or h):
                                             autopilot.refresh_review_popup(s.db, fb_h or h, force_show=True)
-                                        return 'manual_review_popup'
+                                        return 'manual_review_notified_nonblocking'
                                     except Exception:
                                         pass
                                     return 'draft_ready_not_sent:' + str(sr_res)
@@ -2113,20 +3325,43 @@ def main():
                                 if pend_sends or need_bases:
                                     env_s = auto_sync.default_inspect_env()
                                     cfg_s = auto_sync.get_sync_config(s.db)
-                                    safe_s, _ = auto_sync.check_operation_guards(env_s, cfg_s)
+                                    pend_init_ctx = auto_sync.review_draft_binding_context(s.db, room_id) or None
+                                    safe_s, _ = auto_sync.check_operation_guards(env_s, cfg_s, synthetic_context=pend_init_ctx)
                                     if safe_s:
                                         orig_bundle = str(env_s.get('frontmost_bundle_id') or '')
                                         if pend_sends:
-                                            tgt = pend_sends[0]
-                                            sel_r = auto_sync.default_select_title(tgt['title'], min_idle=float(cfg_s.get('min_idle_seconds') or 25.0))
-                                            if sel_r.get('ok'):
+                                            # Build 4057/4058/4059 P0-02/#03/#06: Iterate through ALL pending auto-send rooms so
+                                            # one invalid/unselectable or review-routed room NEVER blocks other contacts!
+                                            switched_any_pend = False
+                                            last_syn_ctx = pend_init_ctx
+                                            aborted_pend = False
+                                            for tgt in pend_sends:
+                                                if STOP.exists():
+                                                    aborted_pend = True
+                                                    break
+                                                sel_r = auto_sync.default_select_title(
+                                                    tgt['title'],
+                                                    min_idle=float(cfg_s.get('min_idle_seconds') or 25.0),
+                                                    synthetic_context=last_syn_ctx,
+                                                )
+                                                if not sel_r or not sel_r.get('ok'):
+                                                    if auto_sync._is_user_activity_reason(str((sel_r or {}).get('reason') or '')):
+                                                        aborted_pend = True
+                                                        break
+                                                    continue
+                                                switched_any_pend = True
                                                 time.sleep(0.45)
-                                                syn_ctx = {'saved_mouse': (sel_r.get('saved_mouse_x'), sel_r.get('saved_mouse_y')), 'min_kbd_idle': float(cfg_s.get('min_idle_seconds') or 25.0)}
-                                                def _is_user_active_pend():
+                                                syn_ctx = {
+                                                    'saved_mouse': (sel_r.get('saved_mouse_x'), sel_r.get('saved_mouse_y')),
+                                                    'min_kbd_idle': float(cfg_s.get('min_idle_seconds') or 25.0),
+                                                }
+                                                syn_ctx.update(auto_sync.review_draft_binding_context(s.db, tgt.get('room_id')))
+                                                last_syn_ctx = syn_ctx
+                                                def _is_user_active_pend(_ctx=syn_ctx):
                                                     _ok_p, _why_p = auto_sync.check_operation_guards(
                                                         auto_sync.default_inspect_env(),
                                                         auto_sync.get_sync_config(s.db),
-                                                        synthetic_context=syn_ctx,
+                                                        synthetic_context=_ctx,
                                                     )
                                                     return (not _ok_p, _why_p)
                                                 cb_pend = _on_idle_room_synced(
@@ -2134,11 +3369,16 @@ def main():
                                                     new_event_ids=tgt['item']['trigger_event_ids'],
                                                     is_user_active_fn=_is_user_active_pend,
                                                 )
-                                                if cb_pend not in ('manual_review_popup', 'user_active'):
-                                                    if page[0] and page[0] != tgt['title']:
-                                                        auto_sync.default_select_title(page[0], min_idle=float(cfg_s.get('min_idle_seconds') or 25.0), synthetic_context=syn_ctx)
-                                                    if orig_bundle and orig_bundle != 'com.alibaba.DingTalkMac':
-                                                        auto_sync.default_restore_app(orig_bundle, synthetic_context=syn_ctx)
+                                                if cb_pend == 'user_active':
+                                                    aborted_pend = True
+                                                    break
+                                                if cb_pend in ('manual_review_popup', 'manual_review_notified_nonblocking'):
+                                                    syn_ctx.update(auto_sync.review_draft_binding_context(s.db, tgt.get('room_id')))
+                                            if switched_any_pend and not aborted_pend:
+                                                if page[0]:
+                                                    auto_sync.default_select_title(page[0], min_idle=float(cfg_s.get('min_idle_seconds') or 25.0), synthetic_context=last_syn_ctx)
+                                                if orig_bundle and orig_bundle != 'com.alibaba.DingTalkMac':
+                                                    auto_sync.default_restore_app(orig_bundle, synthetic_context=last_syn_ctx)
                                         elif need_bases:
                                             bt = need_bases[0]
                                             sel_b = auto_sync.default_select_title(bt['title'], min_idle=float(cfg_s.get('min_idle_seconds') or 25.0))
@@ -2203,9 +3443,37 @@ def main():
                 if verified:h['last_verified_event']=verified
                 if inserted:h['last_event_insert']=commit_at
                 if updated:h['last_event_update']=commit_at;h['last_revision_at']=commit_at
-                # P0-03 (Build 4029): Genuine visible-window vs DB-latest chat bottom verification!
-                bot_ev=verify_visible_chat_bottom(s.db, room_id, page[1], scroll_cursor=metadata.get('scroll_cursor'), is_scrolling=scrolling())
+                # P0 (逻辑增量 4061): Independent AX bottom evidence is measured BEFORE any
+                # keyed-chain dedupe/ingestion. Appending rows can NEVER create bottom trust.
+                ib = independent_bottom_probe(expected_room_title=(page[0] if page else None))
+                h['independent_bottom_evidence'] = bool(ib.get('independent_bottom_evidence'))
+                h['independent_bottom_reason'] = ib.get('reason')
+                # P0 (逻辑增量 4060): Idempotent keyed-chain dedupe for legacy keyless rooms.
+                # Runs only on a verified, non-scrolled, live-bound window with zero genuine new events
+                # so bootstrapped old visible rows never trigger GPT analysis or auto-reply.
+                if (room_id is not None and h.get('active_room_id') == room_id and not new_ids
+                        and ib.get('independent_bottom_evidence')):
+                    try:
+                        bboot = try_keyed_tail_bootstrap(s, h, page[0], page[1], metadata,
+                                                         is_scrolling=scrolling(), independent_bottom=ib)
+                        if bboot.get('ok'):
+                            h['keyed_tail_bootstrap'] = bboot
+                            h['keyed_tail_bootstrap_at'] = time.time()
+                            after_ev, after_pd = s.stats(page[0], room_id=room_id)
+                            _bpos = s.db.execute('select max(position) from context_events where room=?', (room_id,)).fetchone()
+                            h['last_trusted_position'] = _bpos[0] if _bpos and _bpos[0] is not None else None
+                            h['current_room_events'] = after_ev
+                            h['events'] = after_ev
+                            h['pending_batches'] = after_pd
+                            h['last_verified_event'] = bboot['inserted_ids'][-1] if bboot.get('inserted_ids') else h.get('last_verified_event')
+                    except (sqlite3.Error, ValueError, TypeError, OSError):
+                        pass
+                # P0-03 (Build 4029) & P0 (逻辑增量 4061): Genuine visible-window vs DB-latest chat bottom
+                # verification, gated by independent AX bottom evidence (never by appended rows).
+                bot_ev=verify_visible_chat_bottom(s.db, room_id, page[1], scroll_cursor=metadata.get('scroll_cursor'),
+                                                  is_scrolling=scrolling(), independent_bottom=ib)
                 h['bottom_evidence_trusted']=bot_ev['bottom_evidence_trusted']
+                h['_force_bottom_reverify']=False
                 h['in_history_browse_mode']=bot_ev['in_history_browse_mode']
                 h['visible_tail_event_id']=bot_ev['visible_tail_event_id']
                 h['latest_db_event_id']=bot_ev['latest_db_event_id']

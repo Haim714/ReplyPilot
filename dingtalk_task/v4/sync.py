@@ -179,7 +179,10 @@ def row_class(row, ev=None, has_explicit_time=False):
     if is_time_divider_row(row, ev=ev, has_explicit_time=has_explicit_time):return 'time_anchor'
     if isinstance(ev, dict) and ev.get('path') == 'structured' and row[1] in ('self', 'other') and body:
         return 'dynamic' if (is_bot(row) or is_card(row)) else 'message'
-    if (not norm(body)) or body in UI_WORDS or RECEIPT_RE.match(body) or SYSTEM_RE.match(body) or (len(body)<=2 and not row[0]) or (body.startswith('[') and body.endswith(']') and len(body)<=8):
+    # P0-01 (逻辑增量 4064): a row carrying an explicit timestamp stamp is a REAL message row,
+    # never UI chrome, even if its text is short and it has no message_key yet.
+    _has_stamp = bool(len(row) >= 5 and row[4])
+    if (not norm(body)) or body in UI_WORDS or RECEIPT_RE.match(body) or SYSTEM_RE.match(body) or (len(body)<=2 and not row[0] and not _has_stamp) or (body.startswith('[') and body.endswith(']') and len(body)<=8):
         return 'system_element'
     if len(norm(body))<10 and not row[0] and row[1]!='self':return 'partial'
     if is_bot(row) or is_card(row):return 'dynamic'
@@ -292,6 +295,29 @@ def should_update_revision(old,row):
         if a.startswith(b):return False  # stale shorter/partial frame
         return True
     return True
+
+def is_distinct_follow(a, b):
+    """P0-01 (逻辑增量 4064): True when row `b` is demonstrably a DIFFERENT real message from the
+    immediately preceding row `a` even though direction/body look alike (same-text repeat send).
+    Only explicit independent evidence counts: a different message_key, a different explicit
+    timestamp stamp on both rows, or two different CONFIRMED sender names. Never used to merge;
+    used solely to allow appending genuinely independent trailing messages at the live bottom."""
+    if not a or not b or len(a) < 4 or len(b) < 4:
+        return False
+    if a[0] and b[0]:
+        return str(a[0]) != str(b[0])
+    if a[1] != b[1] or norm(a[3]) != norm(b[3]):
+        return False
+    sa = str(a[4] or '').strip() if len(a) >= 5 else ''
+    sb = str(b[4] or '').strip() if len(b) >= 5 else ''
+    if sa and sb and sa != sb:
+        return True
+    na = str(a[2] or '').strip()
+    nb = str(b[2] or '').strip()
+    if na and nb and na not in ('身份未确认',) and nb not in ('身份未确认',) and na != nb:
+        return True
+    return False
+
 
 def is_mirror(a,b):
     """同一正文在未核实身份下被误判了方向；只在周围锚点确认位置时用于对齐，不改写方向。"""
@@ -1001,7 +1027,290 @@ class Timeline:
         contacts.rebuild_message_relations(self.db, room_id=rid)
         return result or []
 
-    def ingest(self, room, rows, mode, evidence=None, room_meta=None, expected_room_id=None):
+    @staticmethod
+    def _keyed_chain_from_pending(db, rid, live_keys, max_chain=60):
+        """Build a uniquely ordered, overlap-consistent chain of keyed pending batches
+        that ends at the live visible tail. Returns (merged_rows, consumed_raw_batches)."""
+        batches = []
+        for (raw,) in db.execute('select batch from pending where room=?', (rid,)).fetchall():
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            has_ex = any(r and len(r) >= 2 and r[1] == 'time' for r in parsed)
+            msgs = [r for r in parsed if r and len(r) >= 2 and r[1] in ('self', 'other')
+                    and not is_time_divider_row(r, has_explicit_time=has_ex)
+                    and str(r[3] or '').strip()]
+            if not msgs or not all(str(r[0] or '').strip() for r in msgs):
+                continue
+            keys = [str(r[0]).strip() for r in msgs]
+            if len(set(keys)) != len(keys):
+                continue
+            batches.append({'raw': raw, 'rows': msgs, 'keys': keys})
+        live_tail = live_keys[-1]
+        seeds = [b for b in batches if b['keys'][-1] == live_tail
+                 and len(b['keys']) <= len(live_keys)
+                 and live_keys[len(live_keys) - len(b['keys']):] == b['keys']]
+        if len(seeds) != 1:
+            return None, []
+        chain = [seeds[0]]
+        used = {seeds[0]['raw']}
+        while len(chain) < max_chain:
+            head = chain[0]['keys']
+            prevs = []
+            for b in batches:
+                if b['raw'] in used:
+                    continue
+                for k in range(min(len(b['keys']), len(head)), 0, -1):
+                    if b['keys'][-k:] == head[:k]:
+                        prevs.append((k, b))
+                        break
+            if not prevs:
+                break
+            best_k = max(k for k, _ in prevs)
+            top = [b for k, b in prevs if k == best_k]
+            if len(top) != 1:
+                return None, []
+            chain.insert(0, top[0])
+            used.add(top[0]['raw'])
+        merged = list(chain[0]['rows'])
+        for b in chain[1:]:
+            mkeys = [str(r[0]).strip() for r in merged]
+            overlap = 0
+            for k in range(min(len(mkeys), len(b['keys'])), 0, -1):
+                if mkeys[-k:] == b['keys'][:k]:
+                    overlap = k
+                    break
+            if overlap <= 0:
+                return None, []
+            merged = merged[:-overlap] + list(b['rows'])
+        final_keys = [str(r[0]).strip() for r in merged]
+        if len(set(final_keys)) != len(final_keys) or len(merged) > max_chain:
+            return None, []
+        positions = {k: i for i, k in enumerate(final_keys)}
+        for b in chain:
+            ordered = [k for k in b['keys'] if k in positions]
+            if ordered != sorted(ordered, key=positions.get):
+                return None, []
+            if any(final_keys[positions[ordered[0]] + i] != k for i, k in enumerate(ordered)):
+                return None, []
+        return merged, [b['raw'] for b in chain]
+
+    def _attach_keyed_chain_in_place(self, rid, chain, live_ev_map, live_rows=None):
+        """P0-01 (逻辑增量 4062/4063): Deduplicate keyed pending chain against EXISTING unkeyed legacy rows.
+
+        Supports BOTH:
+        1. Full tail match (e.g. legacy [A,B,C] + keyed [A,B,C] -> 3 rows, keys supplemented in place).
+        2. Partial tail-to-prefix overlap (e.g. legacy [A,B,C] + keyed [B,C,D] -> 4 rows [A,B,C,D],
+           supplementing keys onto B,C in place and inserting ONLY genuinely new D; NEVER 6 rows!).
+
+        Refuses with `ambiguous_existing_unkeyed_duplicates` whenever the matched overlap sequence
+        appears more than once in legacy unkeyed rows, or `chain_matches_interior_unkeyed_history`
+        if the whole chain already sits inside earlier legacy history.
+        """
+        db = self.db
+        k = len(chain or [])
+        if k <= 0:
+            return {'matched': False}
+        unkeyed = db.execute(
+            "select id,direction,body from events where room=? and (message_key is null or message_key='') order by position,id",
+            (rid,),
+        ).fetchall()
+        if not unkeyed:
+            return {'matched': False}
+
+        def _sig(d, b):
+            return (str(d or ''), norm(str(b or '')))
+
+        unkeyed_sigs = [_sig(d, b) for (_i, d, b) in unkeyed]
+        chain_sigs = [_sig(r[1], r[3] if len(r) > 3 else '') for r in chain]
+
+        # Find the longest tail-of-unkeyed == prefix-of-chain overlap (ov in min(len(unkeyed), k) .. 1).
+        ov = 0
+        max_ov = min(len(unkeyed_sigs), k)
+        for cand_ov in range(max_ov, 0, -1):
+            if unkeyed_sigs[-cand_ov:] == chain_sigs[:cand_ov]:
+                ov = cand_ov
+                break
+
+        if ov == 0:
+            # Guard: if the entire chain already appears as an interior contiguous slice of unkeyed history,
+            # refuse instead of duplicating older history onto the bottom!
+            if len(unkeyed_sigs) >= k:
+                for start in range(len(unkeyed_sigs) - k + 1):
+                    if unkeyed_sigs[start:start + k] == chain_sigs:
+                        return {'matched': True, 'ok': False, 'reason': 'chain_matches_interior_unkeyed_history'}
+            return {'matched': False}
+
+        overlap_sigs = chain_sigs[:ov]
+        # Verify the overlap slice occurs strictly ONCE in unkeyed_sigs (no duplicate-content ambiguity!).
+        occ = sum(
+            1 for start in range(len(unkeyed_sigs) - ov + 1)
+            if unkeyed_sigs[start:start + ov] == overlap_sigs
+        )
+        if occ != 1:
+            return {'matched': True, 'ok': False, 'reason': 'ambiguous_existing_unkeyed_duplicates'}
+        # For a full-chain match, also preserve 4062's per-element uniqueness check when any row repeats.
+        if ov == k:
+            counts = {}
+            for sg in unkeyed_sigs:
+                counts[sg] = counts.get(sg, 0) + 1
+            if any(counts.get(sg, 0) > 1 for sg in overlap_sigs):
+                return {'matched': True, 'ok': False, 'reason': 'ambiguous_existing_unkeyed_duplicates'}
+
+        chain_keys = [str(r[0]).strip() for r in chain]
+        if len(set(chain_keys)) != len(chain_keys):
+            return {'matched': True, 'ok': False, 'reason': 'duplicate_chain_keys'}
+        if any(db.execute('select 1 from events where room=? and message_key=?', (rid, ck)).fetchone() for ck in chain_keys):
+            return {'matched': True, 'ok': False, 'reason': 'chain_key_already_in_db'}
+
+        rows = list(live_rows or chain)
+        sdig = digest_rows(rows)
+        overlap_rows = unkeyed[-ov:]
+        updated_ids = [int(t[0]) for t in overlap_rows]
+        overlap_keys = chain_keys[:ov]
+        new_suffix = chain[ov:]
+        inserted_ids = []
+        right = db.execute('select max(position) from events where room=?', (rid,)).fetchone()[0]
+        base = (int(right) + 1) if right is not None else 0
+
+        with db:
+            self.remember_snapshot(rid, rows, 'keyed_tail_backfill' if not new_suffix else 'keyed_partial_overlap_merge')
+            sid_row = db.execute('select id from snapshots where room=? and digest=?', (rid, sdig)).fetchone()
+            sid = sid_row[0] if sid_row else None
+            for idx, (eid, ck) in enumerate(zip(updated_ids, overlap_keys)):
+                db.execute("update events set message_key=? where id=? and room=? and (message_key is null or message_key='')",
+                           (ck, eid, rid))
+                self._record_evidence(rid, eid, sdig, idx, live_ev_map.get(ck))
+                if sid is not None:
+                    try:
+                        db.execute('insert or ignore into capture_links values(?,?,?,?)', (sid, eid, idx, 'backfilled'))
+                    except sqlite3.Error:
+                        pass
+            for s_idx, r in enumerate(new_suffix):
+                key, direction, name, body, stamp = (list(r) + [None] * 5)[:5]
+                key = str(key).strip()
+                direction = str(direction or '')
+                if direction not in ('self', 'other'):
+                    continue
+                ev = live_ev_map.get(key)
+                author = self._author_for(rid, r, ev)
+                eid = db.execute(
+                    'insert into events(room,author,direction,body,raw_body,sent_at,captured_at,time_source,time_precision,position,source,message_key,eligible) '
+                    'values(?,?,?,?,?,?,CURRENT_TIMESTAMP,?,?,?,?,?,?)',
+                    (rid, author, direction, clean_store(str(body or ''), structured=bool(ev)),
+                     str(body or ''), stamp, 'row_stamp' if stamp else 'unknown',
+                     'row_stamp' if stamp else 'unknown', base + s_idx, 'snapshot', key, 0),
+                ).lastrowid
+                inserted_ids.append(int(eid))
+                self._record_evidence(rid, eid, sdig, ov + s_idx, ev)
+                if sid is not None:
+                    try:
+                        db.execute('insert or ignore into capture_links values(?,?,?,?)', (sid, eid, ov + s_idx, 'created'))
+                    except sqlite3.Error:
+                        pass
+            reason_tag = 'keyed_backfill_in_place' if not inserted_ids else 'keyed_partial_overlap_merge'
+            self._mark_snapshot(rid, rows, 'saved', reason_tag)
+            self.bump_history_version()
+        contacts.rebuild_message_relations(db, room_id=rid)
+        return {'matched': True, 'ok': True, 'reason': reason_tag,
+                'updated_ids': updated_ids, 'inserted_ids': inserted_ids,
+                'overlap_count': ov, 'chain_keys': chain_keys}
+
+    def bootstrap_keyed_tail(self, rid, room, live_rows, evidence=None, *,
+                             live_confirmed=True, at_bottom=True, max_chain=60):
+        """P0 (逻辑增量 4060/4063): Evidence-gated keyed-tail bootstrap for legacy keyless rooms.
+
+        Only attaches/appends a uniquely chained, structured message_key suffix that is visibly
+        confirmed at the live chat bottom. Deduplicates full AND partial tail overlaps in place
+        (ABC + BCD -> ABCD, never 6 rows). NEVER fabricates bottom trust, NEVER marks bootstrapped
+        rows as live-eligible for auto-reply.
+        """
+        db = self.db
+        if not live_confirmed or not at_bottom or rid is None or not room:
+            return {'ok': False, 'reason': 'guard_rejected'}
+        keyed = db.execute("select count(*) from context_events where room=? and message_key is not null and message_key!=''", (rid,)).fetchone()[0]
+        if keyed:
+            return {'ok': False, 'reason': 'room_already_has_keyed_events'}
+        has_ex = any(r and len(r) >= 2 and r[1] == 'time' for r in (live_rows or []))
+        live_msgs = [r for r in (live_rows or []) if r and len(r) >= 2 and r[1] in ('self', 'other')
+                     and not is_time_divider_row(r, has_explicit_time=has_ex) and str(r[3] or '').strip()]
+        live_ev_map = {}
+        if evidence and len(evidence) == len(live_rows):
+            for r, ev in zip(live_rows, evidence):
+                if r and r[0]:
+                    ne = _normalize_evidence(ev)
+                    if ne and ne.get('path') == 'structured' and ne.get('key') == str(r[0]).strip():
+                        live_ev_map[str(r[0]).strip()] = ne
+        if not live_msgs or not all(str(r[0] or '').strip() and str(r[0]).strip() in live_ev_map for r in live_msgs):
+            return {'ok': False, 'reason': 'live_rows_not_structured_keyed'}
+        live_keys = [str(r[0]).strip() for r in live_msgs]
+        if len(set(live_keys)) != len(live_keys):
+            return {'ok': False, 'reason': 'live_duplicate_keys'}
+        chain, consumed = self._keyed_chain_from_pending(db, rid, live_keys, max_chain=max_chain)
+        if not chain:
+            return {'ok': False, 'reason': 'no_unique_keyed_pending_chain'}
+        chain_keys = [str(r[0]).strip() for r in chain]
+        # P0-01 (逻辑增量 4062/4063): First try full OR partial overlap dedup against existing unkeyed rows
+        # (ABC + ABC -> 3 rows; ABC + BCD -> 4 rows ABCD, NEVER 6!).
+        attach = self._attach_keyed_chain_in_place(rid, chain, live_ev_map, live_rows=live_rows)
+        if attach.get('matched'):
+            if not attach.get('ok'):
+                return {'ok': False, 'reason': attach.get('reason') or 'attach_rejected'}
+            with db:
+                db.execute('create table if not exists resolved_batches(room integer,batch text,unique(room,batch))')
+                for raw in consumed:
+                    db.execute("update pending_meta set status='merged',resolved_at=current_timestamp where room=? and batch=?", (rid, raw))
+                    db.execute('insert or ignore into resolved_batches(room,batch) values(?,?)', (rid, raw))
+                    db.execute('delete from pending where room=? and batch=?', (rid, raw))
+            cnt = db.execute('select count(*) from context_events where room=?', (rid,)).fetchone()[0]
+            return {'ok': True, 'reason': attach['reason'],
+                    'inserted_ids': attach.get('inserted_ids', []),
+                    'updated_ids': attach.get('updated_ids', []),
+                    'overlap_count': attach.get('overlap_count', len(attach.get('updated_ids', []))),
+                    'chain_keys': attach['chain_keys'], 'consumed_pending': len(consumed),
+                    'event_count': int(cnt)}
+        if any(db.execute('select 1 from events where room=? and message_key=?', (rid, k)).fetchone() for k in chain_keys):
+            return {'ok': False, 'reason': 'chain_key_already_in_db'}
+        right = db.execute('select max(position) from events where room=?', (rid,)).fetchone()[0]
+        base = (int(right) + 1) if right is not None else 0
+        sdig = digest_rows(live_rows)
+        with db:
+            self.remember_snapshot(rid, live_rows, 'live_tail_bootstrap')
+            sid = db.execute('select id from snapshots where room=? and digest=?', (rid, sdig)).fetchone()[0]
+            ids = []
+            for idx, r in enumerate(chain):
+                key, direction, name, body, stamp = (list(r) + [None] * 5)[:5]
+                key = str(key).strip()
+                direction = str(direction or '')
+                if direction not in ('self', 'other'):
+                    continue
+                ev = live_ev_map.get(key)
+                author = self._author_for(rid, r, ev)
+                eid = db.execute('insert into events(room,author,direction,body,raw_body,sent_at,captured_at,time_source,time_precision,position,source,message_key,eligible) values(?,?,?,?,?,?,CURRENT_TIMESTAMP,?,?,?,?,?,?)',
+                                 (rid, author, direction, clean_store(str(body or ''), structured=bool(ev)),
+                                  str(body or ''), stamp, 'row_stamp' if stamp else 'unknown',
+                                  'row_stamp' if stamp else 'unknown', base + idx, 'snapshot', key, 0)).lastrowid
+                ids.append(eid)
+                self._record_evidence(rid, eid, sdig, idx, ev)
+            if ids:
+                db.executemany('insert or ignore into capture_links values(?,?,?,?)',
+                               [(sid, eid, idx, 'created') for idx, eid in enumerate(ids)])
+            db.execute('create table if not exists resolved_batches(room integer,batch text,unique(room,batch))')
+            for raw in consumed:
+                db.execute("update pending_meta set status='merged',resolved_at=current_timestamp where room=? and batch=?", (rid, raw))
+                db.execute('insert or ignore into resolved_batches(room,batch) values(?,?)', (rid, raw))
+                db.execute('delete from pending where room=? and batch=?', (rid, raw))
+            self._mark_snapshot(rid, live_rows, 'saved', 'keyed_tail_bootstrap')
+            self.bump_history_version()
+        if ids:
+            contacts.rebuild_message_relations(db, room_id=rid)
+        return {'ok': bool(ids),
+                'reason': 'keyed_tail_bootstrap' if ids else 'no_inserted_rows',
+                'inserted_ids': ids, 'chain_keys': chain_keys,
+                'consumed_pending': len(consumed)}
+
+    def ingest(self, room, rows, mode, evidence=None, room_meta=None, expected_room_id=None, post_ingest_hook=None):
         # rows: stable ID or None, direction, sender, body, original timestamp or None
         # evidence: 与 rows 对齐的读取证据（结构化姓名头/头像哈希/方向），可为空。
         if not rows or mode=='notification': return []
@@ -1025,6 +1334,8 @@ class Timeline:
                 return []
             rid=res['room_id']
             result=self._ingest_into_room(rid, room, rows, mode, evidence=evidence, room_meta=room_meta)
+            if post_ingest_hook is not None:
+                post_ingest_hook(self.db, rid, result)
             if self.db.total_changes>c0:self.bump_history_version()
         return result or []
 
@@ -1089,7 +1400,7 @@ class Timeline:
             if len(found)==1 and self.db.execute("select 1 from capture_links where event_id=? and method in ('created','observed')",(found[0],)).fetchone():
                 self.db.execute("update pending_meta set reason=? where room=? and batch=?",('possible_split_of_event_'+str(found[0]),rid,raw))
                 return True
-        # 2) 检查 @提及 拆行/乱序碎片（如 ['AI小钉:', '样例', '@'] 对应已捕获事件 '样例@AI小钉'）。
+        # 识别拆行或乱序的提及碎片。
         raw_tokens=[str(r[3] or '').strip() for r in rows if str(r[3] or '').strip()]
         if any('@' in t for t in raw_tokens):
             sig=sorted(_strip_punct(t) for t in raw_tokens if _strip_punct(t))
@@ -1385,7 +1696,18 @@ class Timeline:
                         uniq_in_room=sum(1 for o in old if norm(o[3])==tb and o[1]==td)==1
                         if uniq_in_room and len(tb)>=18 and self._chronological_tail_corroborated(original,rows,tpi,original_evidence=original_evidence):
                             chrono_tail_ok=True
-                anchor_ok=bool(keys) or len(exact_sigs)>=2 or (len(exact_sigs)>=1 and (has_bridge or len(exact_sigs|mirror_sigs)>=2)) or full_identical or tail_chain_ok or chrono_tail_ok
+                # P0-01 (4064): at the live bottom, a unique tail alignment followed by trailing rows
+                # that are provably DISTINCT messages (different key / explicit timestamp / sender)
+                # appends them as new rows instead of mis-merging or discarding them.
+                distinct_follow_ok=False
+                if live and M>0 and N>M-start and len(best)==1:
+                    tail_pi=next((pi for oi,pi,k in pairs if oi==M-1 and k=='exact'), None)
+                    paired_pis={pi for _oi,pi,_k in pairs}
+                    if tail_pi is not None and all(i in paired_pis for i in range(0, tail_pi+1)) \
+                       and any(i not in paired_pis for i in range(tail_pi+1, N)) \
+                       and all(is_distinct_follow(rows[i-1], rows[i]) for i in range(tail_pi+1, N)):
+                        distinct_follow_ok=True
+                anchor_ok=bool(keys) or len(exact_sigs)>=2 or (len(exact_sigs)>=1 and (has_bridge or len(exact_sigs|mirror_sigs)>=2)) or full_identical or tail_chain_ok or chrono_tail_ok or distinct_follow_ok
                 if not anchor_ok:
                     gapped=self._align_gapped(old,rows)
                     if gapped is None:

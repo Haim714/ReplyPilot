@@ -12,9 +12,21 @@
 // 5. --inspect is 100% read-only (zero clicks, zero focus changes, zero read-state changes).
 #import <ApplicationServices/ApplicationServices.h>
 #import <AppKit/AppKit.h>
+#import <CommonCrypto/CommonDigest.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+static NSString *sha256Hex(NSString *s){
+ if(!s.length)return @"";
+ NSData *d=[s dataUsingEncoding:NSUTF8StringEncoding];
+ if(!d.length)return @"";
+ unsigned char out[CC_SHA256_DIGEST_LENGTH];
+ CC_SHA256(d.bytes,(CC_LONG)d.length,out);
+ NSMutableString *hex=[NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH*2];
+ for(int i=0;i<CC_SHA256_DIGEST_LENGTH;i++)[hex appendFormat:@"%02x",out[i]];
+ return hex;
+}
 
 static id av(AXUIElementRef e, CFStringRef a){
  CFTypeRef v=NULL;
@@ -127,7 +139,48 @@ static BOOL isPointOccludedAbovePID(CGPoint pt, pid_t dtPid, NSString **occluder
  return NO;
 }
 
-static void inspectWindowSafety(AXUIElementRef node, int depth, int *budget, BOOL *inputFocused, BOOL *hasDraft, BOOL *hasModal, NSMutableArray *webTitles){
+static void findHeaderTexts(AXUIElementRef node, CGRect hdrBox, int depth, int *budget, NSMutableArray *out){
+ if(!node||depth>16||--*budget<0)return;
+ NSString *role=av(node,kAXRoleAttribute)?:@"";
+ if([role isEqual:@"AXStaticText"]||[role isEqual:@"AXTextField"]){
+  NSString *v=trim(av(node,kAXValueAttribute));
+  if(!v.length)v=trim(av(node,kAXTitleAttribute));
+  if(v.length){
+   CGRect f=frameOf((__bridge id)node);
+   if(f.origin.x>=hdrBox.origin.x&&f.origin.y>=hdrBox.origin.y&&CGRectGetMaxY(f)<=CGRectGetMaxY(hdrBox)&&f.size.height>=10){
+    [out addObject:@{@"text":v,@"x":@(f.origin.x),@"y":@(f.origin.y),@"h":@(f.size.height)}];
+   }
+  }
+ }
+ id kids=av(node,kAXChildrenAttribute);
+ if([kids isKindOfClass:NSArray.class]){
+  for(id c in (NSArray*)kids){if(*budget<=0)break;findHeaderTexts((__bridge AXUIElementRef)c,hdrBox,depth+1,budget,out);}
+ }
+}
+
+static NSString *readChatHeaderTitle(AXUIElementRef win, AXUIElementRef mainWeb, CGRect wf){
+ if(mainWeb){
+  NSString *wt=trim(av(mainWeb,kAXTitleAttribute));
+  if(wt.length&&![wt containsString:@"chatbox"])return wt;
+ }
+ CGRect wr=mainWeb?frameOf((__bridge id)mainWeb):CGRectMake(wf.origin.x+wf.size.width*0.32, wf.origin.y+90, wf.size.width*0.68, wf.size.height-90);
+ CGRect hdrBox=CGRectMake(wr.origin.x-20, wf.origin.y+20, wr.size.width+20, fmax(90.0, wr.origin.y-wf.origin.y));
+ NSMutableArray *texts=[NSMutableArray array];
+ int b=1500;
+ findHeaderTexts(win,hdrBox,0,&b,texts);
+ NSString *best=@"";
+ double bestScore=-1e9;
+ for(NSDictionary *it in texts){
+  NSString *t=it[@"text"];
+  if(t.length<1||t.length>80)continue;
+  if([t isEqual:@"钉钉"]||[t isEqual:@"搜索"]||[t hasPrefix:@"("])continue;
+  double score=[it[@"h"] doubleValue]*3.0 - ([it[@"x"] doubleValue]-hdrBox.origin.x)*0.02 - ([it[@"y"] doubleValue]-hdrBox.origin.y)*0.05;
+  if(score>bestScore){bestScore=score;best=t;}
+ }
+ return best;
+}
+
+static void inspectWindowSafety(AXUIElementRef node, int depth, int *budget, BOOL *inputFocused, BOOL *hasDraft, NSString **draftShaOut, NSUInteger *draftLenOut, BOOL *hasModal, NSMutableArray *webTitles, id *mainWebOut){
  if(depth>24||--*budget<0||!node)return;
  NSString *role=av(node,kAXRoleAttribute)?:@"";
  if([role isEqual:@"AXSheet"]||[role isEqual:@"AXDialog"]||[role isEqual:@"AXPopover"]){
@@ -137,14 +190,19 @@ static void inspectWindowSafety(AXUIElementRef node, int depth, int *budget, BOO
   id foc=av(node,kAXFocusedAttribute);
   if([foc respondsToSelector:@selector(boolValue)]&&[foc boolValue])*inputFocused=YES;
   NSString *v=trim(av(node,kAXValueAttribute));
-  if(v.length>0)*hasDraft=YES;
+  if(v.length>0){
+   *hasDraft=YES;
+   if(draftShaOut&&![*draftShaOut length])*draftShaOut=sha256Hex(v);
+   if(draftLenOut&&*draftLenOut==0)*draftLenOut=v.length;
+  }
   return;
  }
  if([role isEqual:@"AXWebArea"]){
   NSString *url=[av(node,kAXURLAttribute) description]?:@"";
-  if([url containsString:@"chatbox.html"]){
+  if([url containsString:@"chatbox.html"]||[url containsString:@"dingtalk"]||[url length]==0){
    NSString *t=trim(av(node,kAXTitleAttribute));
    [webTitles addObject:t?:@""];
+   if(mainWebOut&&!*mainWebOut)*mainWebOut=(__bridge id)node;
   }
   return;
  }
@@ -153,9 +211,62 @@ static void inspectWindowSafety(AXUIElementRef node, int depth, int *budget, BOO
  if([kids isKindOfClass:NSArray.class]){
   for(id c in (NSArray*)kids){
    if(*budget<=0)break;
-   inspectWindowSafety((__bridge AXUIElementRef)c,depth+1,budget,inputFocused,hasDraft,hasModal,webTitles);
+   inspectWindowSafety((__bridge AXUIElementRef)c,depth+1,budget,inputFocused,hasDraft,draftShaOut,draftLenOut,hasModal,webTitles,mainWebOut);
   }
  }
+}
+
+static id findSidebarScrollBar(id container){
+ if(!container)return nil;
+ id cur=container;
+ for(int i=0;i<4&&cur;i++){
+  AXUIElementRef e=(__bridge AXUIElementRef)cur;
+  id vbar=av(e,kAXVerticalScrollBarAttribute);
+  if(vbar)return vbar;
+  cur=av(e,kAXParentAttribute);
+ }
+ return nil;
+}
+
+static void collectVisibleSidebarTitles(AXUIElementRef node, CGRect visibleWin, int depth, int *budget, NSMutableArray *titlesOut){
+ if(depth>16||--*budget<0||!node)return;
+ NSString *role=av(node,kAXRoleAttribute)?:@"";
+ if([role isEqual:@"AXStaticText"]||[role isEqual:@"AXTextField"]){
+  NSString *v=trim(av(node,kAXValueAttribute));
+  if(!v.length)v=trim(av(node,kAXTitleAttribute));
+  if(v.length){
+   CGRect f=frameOf((__bridge id)node);
+   if(f.size.width>=8&&f.size.height>=8&&
+      f.origin.y>=visibleWin.origin.y+40&&
+      CGRectGetMaxY(f)<=CGRectGetMaxY(visibleWin)-6&&
+      f.origin.x>=visibleWin.origin.x&&
+      CGRectGetMaxX(f)<=visibleWin.origin.x+visibleWin.size.width*0.55){
+    if(![titlesOut containsObject:v])[titlesOut addObject:v];
+   }
+  }
+ }
+ id kids=av(node,kAXChildrenAttribute);
+ if([kids isKindOfClass:NSArray.class]){
+  for(id c in (NSArray*)kids){if(*budget<=0)break;collectVisibleSidebarTitles((__bridge AXUIElementRef)c,visibleWin,depth+1,budget,titlesOut);}
+ }
+}
+
+static BOOL rowContainsExactTitle(AXUIElementRef node, NSString *wantTitle, int depth, int *budget){
+ if(depth>8||--*budget<0||!node)return NO;
+ NSString *role=av(node,kAXRoleAttribute)?:@"";
+ if([role isEqual:@"AXStaticText"]||[role isEqual:@"AXTextField"]||[role isEqual:@"AXButton"]){
+  NSString *v=trim(av(node,kAXValueAttribute));
+  if(!v.length)v=trim(av(node,kAXTitleAttribute));
+  if([v isEqual:wantTitle])return YES;
+ }
+ id kids=av(node,kAXChildrenAttribute);
+ if([kids isKindOfClass:NSArray.class]){
+  for(id c in (NSArray*)kids){
+   if(*budget<=0)break;
+   if(rowContainsExactTitle((__bridge AXUIElementRef)c,wantTitle,depth+1,budget))return YES;
+  }
+ }
+ return NO;
 }
 
 static void findMatchingTitleNodesInContainer(AXUIElementRef node, CGRect visibleWin, NSString *wantTitle, int depth, int *budget, NSMutableArray *hitsOut){
@@ -178,6 +289,18 @@ static void findMatchingTitleNodesInContainer(AXUIElementRef node, CGRect visibl
     }
     if(!dup)[hitsOut addObject:(__bridge id)node];
    }
+  }
+ }
+ // Build 4059 P0-01: On virtualized AXTable/AXOutline containers, inspect ONLY kAXVisibleRowsAttribute
+ // (~14 rows instead of 80+ offscreen rows) so multi-stop sidebar scans run 5x faster and never time out!
+ if(depth==0&&([role isEqual:@"AXTable"]||[role isEqual:@"AXOutline"]||[role isEqual:@"AXList"])){
+  id vrows=av(node,kAXVisibleRowsAttribute);
+  if([vrows isKindOfClass:NSArray.class]&&[(NSArray*)vrows count]>0){
+   for(id vr in (NSArray*)vrows){
+    if(*budget<=0)break;
+    findMatchingTitleNodesInContainer((__bridge AXUIElementRef)vr,visibleWin,wantTitle,depth+1,budget,hitsOut);
+   }
+   return;
   }
  }
  id kids=av(node,kAXChildrenAttribute);
@@ -282,8 +405,11 @@ int main(int argc, const char **argv){@autoreleasepool{
  AXUIElementSetMessagingTimeout(root,1.2);
  id windows=av(root,kAXWindowsAttribute);
  BOOL inputFocused=NO,hasDraft=NO,hasModal=NO,hasCall=NO;
+ NSString *draftSha=@"";
+ NSUInteger draftLen=0;
  int visibleChatWindows=0;
  id mainWin=av(root,kAXMainWindowAttribute)?:av(root,kAXFocusedWindowAttribute);
+ id mainWeb=nil;
  NSMutableArray *allWebs=[NSMutableArray array];
 
  if([windows isKindOfClass:NSArray.class]){
@@ -298,11 +424,81 @@ int main(int argc, const char **argv){@autoreleasepool{
    if(!mainWin)mainWin=w;
    int b=1600;
    NSMutableArray *wtitles=[NSMutableArray array];
-   inspectWindowSafety(we,0,&b,&inputFocused,&hasDraft,&hasModal,wtitles);
-   if(wtitles.count){visibleChatWindows++;[allWebs addObjectsFromArray:wtitles];}
+   id wWeb=nil;
+   inspectWindowSafety(we,0,&b,&inputFocused,&hasDraft,&draftSha,&draftLen,&hasModal,wtitles,&wWeb);
+   if(wtitles.count){
+    visibleChatWindows++;
+    [allWebs addObjectsFromArray:wtitles];
+    if(!mainWeb&&wWeb)mainWeb=wWeb;
+   }
   }
  }
  CGRect mainWf=mainWin?frameOf(mainWin):CGRectZero;
+ NSString *currentChatTitle=(mainWin?readChatHeaderTitle((__bridge AXUIElementRef)mainWin,(__bridge AXUIElementRef)mainWeb,mainWf):@"")?:@"";
+ NSString *currentChatTitleSha=currentChatTitle.length?sha256Hex(currentChatTitle):@"";
+
+ if([cmd isEqual:@"--probe-sidebar"]){
+  NSString *wantTitle=(argc>=3)?trim([NSString stringWithUTF8String:argv[2]]):@"";
+  NSMutableArray *containers=[NSMutableArray array];
+  if(mainWin){
+   int sb=2400;
+   findSidebarContainers((__bridge AXUIElementRef)mainWin,mainWf,0,&sb,containers);
+  }
+  NSInteger bestRows=0, bestVisRows=0, offscreenHits=0, visibleHits=0;
+  BOOL sbFound=NO, sbSettable=NO;
+  id sbVal=nil;
+  NSMutableArray *visTitles=[NSMutableArray array];
+  for(id c in containers){
+   AXUIElementRef ce=(__bridge AXUIElementRef)c;
+   NSArray *rows=av(ce,kAXRowsAttribute);
+   NSArray *vrows=av(ce,kAXVisibleRowsAttribute);
+   if((NSInteger)rows.count>=bestRows){
+    bestRows=(NSInteger)rows.count;
+    bestVisRows=(NSInteger)vrows.count;
+    id vb=findSidebarScrollBar(c);
+    if(vb){
+     sbFound=YES;
+     Boolean isSet=false;
+     AXUIElementIsAttributeSettable((__bridge AXUIElementRef)vb,kAXValueAttribute,&isSet);
+     sbSettable=(BOOL)isSet;
+     sbVal=av((__bridge AXUIElementRef)vb,kAXValueAttribute);
+    }
+   }
+   int tb=1800;
+   collectVisibleSidebarTitles(ce,mainWf,0,&tb,visTitles);
+   if(wantTitle.length){
+    NSMutableArray *m=[NSMutableArray array];
+    int mb=1800;
+    findMatchingTitleNodesInContainer(ce,mainWf,wantTitle,0,&mb,m);
+    visibleHits+=(NSInteger)m.count;
+    if([rows isKindOfClass:NSArray.class]){
+     for(id r in rows){
+      int rb=60;
+      if(rowContainsExactTitle((__bridge AXUIElementRef)r,wantTitle,0,&rb))offscreenHits++;
+     }
+    }
+   }
+  }
+  CFRelease(root);
+  writeJSON(@{
+   @"ok":@(mainWin!=nil),
+   @"sidebar_containers":@(containers.count),
+   @"total_rows":@(bestRows),
+   @"visible_rows":@(bestVisRows),
+   @"scrollbar_found":@(sbFound),
+   @"scrollbar_settable":@(sbSettable),
+   @"scrollbar_value":sbVal?:[NSNull null],
+   @"visible_titles_count":@(visTitles.count),
+   @"visible_matches":@(visibleHits),
+   @"all_row_matches":@(offscreenHits),
+   @"current_chat_title":currentChatTitle?:@"",
+   @"current_chat_title_sha256":currentChatTitleSha?:@"",
+   @"input_has_draft":@(hasDraft),
+   @"draft_sha256":draftSha?:@"",
+   @"draft_len":@(draftLen)
+  });
+  return 0;
+ }
 
  if([cmd isEqual:@"--inspect"]){
   CFRelease(root);
@@ -319,14 +515,18 @@ int main(int argc, const char **argv){@autoreleasepool{
    @"frontmost_bundle_id":frontBundle,
    @"app_active":@(app.active),
    @"app_hidden":@(app.hidden),
+   @"current_chat_title":currentChatTitle?:@"",
+   @"current_chat_title_sha256":currentChatTitleSha?:@"",
    @"input_focused":@(inputFocused),
    @"input_has_draft":@(hasDraft),
+   @"draft_sha256":draftSha?:@"",
+   @"draft_len":@(draftLen),
    @"modal_active":@(hasModal),
    @"call_or_file_dialog_active":@(hasCall),
    @"visible_chat_windows":@(visibleChatWindows),
    @"extra_chat_windows":@(MAX(0,visibleChatWindows-1)),
    @"window_frame":@[@(round(mainWf.origin.x)),@(round(mainWf.origin.y)),@(round(mainWf.size.width)),@(round(mainWf.size.height))],
-   @"safe_for_idle_switch":@(!hasDraft&&!hasModal&&!hasCall&&!app.hidden&&mainWin!=nil)
+   @"safe_for_idle_switch":@(!hasDraft&&!hasModal&&!hasCall&&!app.hidden&&mainWin!=nil&&mainWf.size.width>=200&&mainWf.size.height>=160&&![frontBundle isEqual:@"com.apple.loginwindow"]&&![frontBundle isEqual:@"com.apple.ScreenSaver.Engine"])
   });
   return 0;
  }
@@ -336,18 +536,53 @@ int main(int argc, const char **argv){@autoreleasepool{
   NSString *wantTitle=trim([NSString stringWithUTF8String:argv[2]]);
   double minIdle=(argc>=4)?atof(argv[3]):25.0;
   // Optional synthetic continuation guard: --after-synthetic <expected_x> <expected_y> <min_kbd_idle>
-  BOOL afterSynthetic=NO;
+  // Build 4059 P0-02 STRICT room-bound cryptographic assistant review draft allowlist:
+  // --allow-assistant-draft-binding <room_title_sha256:draft_sha256,...>
+  // (Same draft text in a DIFFERENT chat, OR even a 1-character edit in the SAME chat,
+  //  OR an unverified current chat title MUST strictly fail with `unsent_draft_present`!)
+  BOOL afterSynthetic=NO, dryRunLocate=NO;
   double expectedX=0, expectedY=0, minKbdIdle=25.0;
-  for(int ai=4;ai+3<argc;ai++){
-   if(strcmp(argv[ai],"--after-synthetic")==0){
+  NSMutableSet *allowedDraftBindings=[NSMutableSet set];
+  for(int ai=4;ai<argc;ai++){
+   if(strcmp(argv[ai],"--after-synthetic")==0&&ai+3<argc){
     afterSynthetic=YES;
     expectedX=atof(argv[ai+1]);
     expectedY=atof(argv[ai+2]);
     minKbdIdle=fmax(1.0,atof(argv[ai+3]));
-    break;
+    ai+=3;
+   }else if(strcmp(argv[ai],"--allow-assistant-draft-binding")==0&&ai+1<argc){
+    NSString *csv=[NSString stringWithUTF8String:argv[ai+1]];
+    for(NSString *part in [csv componentsSeparatedByString:@","]){
+     NSString *p=[trim(part) lowercaseString];
+     NSArray *kv=[p componentsSeparatedByString:@":"];
+     if(kv.count==2&&[kv[0] length]==64&&[kv[1] length]==64){
+      [allowedDraftBindings addObject:p];
+     }
+    }
+    ai+=1;
+   }else if(strcmp(argv[ai],"--allow-assistant-draft-sha256")==0&&ai+1<argc){
+    // Deprecated unbound flag intentionally ignored for strict room-bound safety (Build 4059 P0-02).
+    ai+=1;
+   }else if(strcmp(argv[ai],"--dry-run-locate")==0){
+    dryRunLocate=YES;
    }
   }
-  if(hasDraft){CFRelease(root);writeJSON(@{@"ok":@NO,@"reason":@"unsent_draft_present"});return 0;}
+  BOOL preservedAssistantDraft=NO;
+  if(hasDraft){
+   NSString *curBinding=(currentChatTitleSha.length==64&&draftSha.length==64)
+    ? [NSString stringWithFormat:@"%@:%@",[currentChatTitleSha lowercaseString],[draftSha lowercaseString]]
+    : @"";
+   if(curBinding.length==129&&[allowedDraftBindings containsObject:curBinding]){
+    // Verified unmodified assistant-filled review draft strictly bound to THIS open chat room:
+    // preserve it untouched in DingTalk while safely switching to Contact B!
+    preservedAssistantDraft=YES;
+   }else{
+    CFRelease(root);
+    writeJSON(@{@"ok":@NO,@"reason":@"unsent_draft_present",@"draft_len":@(draftLen),
+                @"draft_room_verified":@(currentChatTitleSha.length==64)});
+    return 0;
+   }
+  }
   if(hasModal||hasCall){CFRelease(root);writeJSON(@{@"ok":@NO,@"reason":@"modal_or_call_active"});return 0;}
 
   if(afterSynthetic){
@@ -387,22 +622,130 @@ int main(int argc, const char **argv){@autoreleasepool{
   NSMutableArray *containers=[NSMutableArray array];
   int sb=2400;
   findSidebarContainers((__bridge AXUIElementRef)mainWin,wf,0,&sb,containers);
+  NSMutableArray *locatePathsTried=[NSMutableArray arrayWithObject:@"visible_sidebar"];
+  NSString *locatePath=@"visible_sidebar";
+  int scrollStepsUsed=0;
   NSMutableArray *matches=[NSMutableArray array];
   for(id c in containers){
    int cb=1800;
    findMatchingTitleNodesInContainer((__bridge AXUIElementRef)c,wf,wantTitle,0,&cb,matches);
   }
+
+  // Build 4058 P0-03: Multi-path localization when target is scrolled offscreen in sidebar!
+  // Path 2a: Pure AXVerticalScrollBar bounded sweep (NO keyboard, NO clipboard, zero focus steal!
+  // Re-queries sidebar containers & AXVerticalScrollBar fresh on each step because DingTalk recycles virtualized AX nodes!)
+  id origSbVal=nil;
+  BOOL scrolledSidebar=NO;
+  id (^findFreshSidebarVBar)(NSArray **) = ^id(NSArray **containersOut){
+   NSMutableArray *cs=[NSMutableArray array];
+   int b2=2400;
+   findSidebarContainers((__bridge AXUIElementRef)mainWin,wf,0,&b2,cs);
+   if(containersOut)*containersOut=cs;
+   id bestC=nil; NSInteger maxR=-1;
+   for(id c in cs){
+    NSArray *rows=av((__bridge AXUIElementRef)c,kAXRowsAttribute);
+    NSInteger rc=[rows isKindOfClass:NSArray.class]?(NSInteger)rows.count:0;
+    if(rc>maxR){maxR=rc;bestC=c;}
+   }
+   return bestC?findSidebarScrollBar(bestC):nil;
+  };
+  if(matches.count==0){
+   NSArray *freshCs=nil;
+   id vbar0=findFreshSidebarVBar(&freshCs);
+   Boolean sbSettable=false;
+   if(vbar0)AXUIElementIsAttributeSettable((__bridge AXUIElementRef)vbar0,kAXValueAttribute,&sbSettable);
+   if(vbar0&&sbSettable){
+    [locatePathsTried addObject:@"sidebar_ax_scroll"];
+    origSbVal=av((__bridge AXUIElementRef)vbar0,kAXValueAttribute);
+    // Build 4059 P0-01: Dense 11-stop coverage (0.10 step -> 2x overlap on 14/70 viewport)
+    // with 8.5s internal wall-clock budget so scan ALWAYS restores scrollbar & never times out!
+    double stops[]={0.0, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.0};
+    CFAbsoluteTime scanDeadline=CFAbsoluteTimeGetCurrent()+8.5;
+    BOOL abortedByUser=NO;
+    for(int si=0;si<(int)(sizeof(stops)/sizeof(stops[0]));si++){
+     if(CFAbsoluteTimeGetCurrent()>scanDeadline)break;
+     double kbdNowStep=CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState,kCGEventKeyDown);
+     double mMoveStep=CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState,kCGEventMouseMoved);
+     double mClickStep=fmin(
+      CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState,kCGEventLeftMouseDown),
+      CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState,kCGEventRightMouseDown));
+     BOOL hmStep=NO; CGPoint mpStep=currentMousePoint(&hmStep);
+     if(afterSynthetic){
+      if(kbdNowStep<minKbdIdle||(hmStep&&hypot(mpStep.x-expectedX,mpStep.y-expectedY)>10.0)){abortedByUser=YES;break;}
+     }else{
+      double reqIdle=fmax(minIdle,1.0);
+      // Exclude kCGEventScrollWheel during our own AXVerticalScrollBar sweep, while still strictly
+      // aborting on ANY user keyboard, mouse movement, or mouse click activity!
+      if(kbdNowStep<reqIdle||mMoveStep<reqIdle||mClickStep<reqIdle){abortedByUser=YES;break;}
+     }
+     NSArray *stepCs=nil;
+     id vbar=findFreshSidebarVBar(&stepCs);
+     if(!vbar){usleep(100000);vbar=findFreshSidebarVBar(&stepCs);}
+     if(!vbar)break;
+     NSNumber *nv=@(stops[si]);
+     AXError se=AXUIElementSetAttributeValue((__bridge AXUIElementRef)vbar,kAXValueAttribute,(__bridge CFTypeRef)nv);
+     if(se!=kAXErrorSuccess){
+      usleep(100000);
+      vbar=findFreshSidebarVBar(&stepCs);
+      if(!vbar||AXUIElementSetAttributeValue((__bridge AXUIElementRef)vbar,kAXValueAttribute,(__bridge CFTypeRef)nv)!=kAXErrorSuccess)break;
+     }
+     scrolledSidebar=YES;
+     scrollStepsUsed++;
+     usleep(140000);
+     // Re-query fresh containers after virtualized table re-renders
+     NSArray *scanCs=nil;
+     findFreshSidebarVBar(&scanCs);
+     [matches removeAllObjects];
+     for(id c in (scanCs?:containers)){
+      int cb=1400;
+      findMatchingTitleNodesInContainer((__bridge AXUIElementRef)c,wf,wantTitle,0,&cb,matches);
+     }
+     if(matches.count>0){
+      locatePath=@"sidebar_ax_scroll";
+      break;
+     }
+    }
+    if(abortedByUser){
+     if(scrolledSidebar&&origSbVal){id vr=findFreshSidebarVBar(NULL);if(vr)AXUIElementSetAttributeValue((__bridge AXUIElementRef)vr,kAXValueAttribute,(__bridge CFTypeRef)origSbVal);}
+     CFRelease(root);
+     writeJSON(@{@"ok":@NO,@"reason":@"user_became_active_during_sidebar_scan",@"locate_paths_tried":locatePathsTried,@"scroll_steps":@(scrollStepsUsed)});
+     return 0;
+    }
+    if(matches.count==0&&scrolledSidebar&&origSbVal){
+     id vr=findFreshSidebarVBar(NULL);
+     if(vr)AXUIElementSetAttributeValue((__bridge AXUIElementRef)vr,kAXValueAttribute,(__bridge CFTypeRef)origSbVal);
+    }
+   }
+  }
+
   if(matches.count==0){
    CFRelease(root);
-   writeJSON(@{@"ok":@NO,@"reason":@"target_row_not_visible_in_sidebar",@"sidebar_containers":@(containers.count)});
+   writeJSON(@{
+    @"ok":@NO,
+    @"reason":(scrollStepsUsed>0?@"target_not_found_after_sidebar_scan":@"target_row_not_visible_in_sidebar"),
+    @"sidebar_containers":@(containers.count),
+    @"locate_paths_tried":locatePathsTried,
+    @"scroll_steps":@(scrollStepsUsed),
+    @"safe_wait_reason":@"target_not_visible_waiting_natural_open"
+   });
    return 0;
   }
   if(matches.count>1){
+   if(scrolledSidebar&&origSbVal){id vr=findFreshSidebarVBar(NULL);if(vr)AXUIElementSetAttributeValue((__bridge AXUIElementRef)vr,kAXValueAttribute,(__bridge CFTypeRef)origSbVal);}
    CFRelease(root);
-   writeJSON(@{@"ok":@NO,@"reason":@"ambiguous_duplicate_sidebar_title",@"matches":@(matches.count)});
+   writeJSON(@{@"ok":@NO,@"reason":@"ambiguous_duplicate_sidebar_title",@"matches":@(matches.count),@"locate_path":locatePath});
    return 0;
   }
   id hitNode=matches.firstObject;
+  if(dryRunLocate){
+   CGRect df=frameOf(hitNode);
+   if(scrolledSidebar&&origSbVal){id vr=findFreshSidebarVBar(NULL);if(vr)AXUIElementSetAttributeValue((__bridge AXUIElementRef)vr,kAXValueAttribute,(__bridge CFTypeRef)origSbVal);}
+   CFRelease(root);
+   writeJSON(@{@"ok":@YES,@"dry_run":@YES,@"reason":@"located",@"locate_path":locatePath,@"locate_paths_tried":locatePathsTried,
+               @"scroll_steps":@(scrollStepsUsed),@"preserved_assistant_review_draft":@(preservedAssistantDraft),
+               @"frame":@[@(round(df.origin.x)),@(round(df.origin.y)),@(round(df.size.width)),@(round(df.size.height))]});
+   return 0;
+  }
 
   // Raise DingTalk via /usr/bin/open -b if needed (only for initial non-synthetic switch; afterSynthetic requires DingTalk still frontmost)
   AXError axErr=kAXErrorFailure;
@@ -493,6 +836,10 @@ int main(int argc, const char **argv){@autoreleasepool{
    return 0;
   }
   writeJSON(@{@"ok":@YES,@"reason":@"selected",@"method":method,
+              @"locate_path":locatePath,
+              @"locate_paths_tried":locatePathsTried,
+              @"scroll_steps":@(scrollStepsUsed),
+              @"preserved_assistant_review_draft":@(preservedAssistantDraft),
               @"idle_seconds":@(round(idleNow*100)/100.0),
               @"keyboard_idle_seconds":@(round(kbdNow*100)/100.0),
               @"saved_mouse_x":@(round(savedPt.x*10)/10.0),

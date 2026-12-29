@@ -1,4 +1,5 @@
 """Foreground-safe DingTalk inbox. Notification previews are hints, never message bodies."""
+from collections import OrderedDict
 import hashlib
 import json
 import math
@@ -772,14 +773,47 @@ def _insert_job(db,rid,ids,source,epoch,limits):
     if created and rule:
         db.execute('INSERT INTO dm_job_rules VALUES(?,?,?,?)',(ids[-1],rule['revision'],first,due))
     if created and prefix:
-        db.execute("UPDATE inbox_draft_jobs SET status='merged_into_next' WHERE tail=?",(prefix[-1],))
+        prev_st_row = db.execute("SELECT status FROM inbox_draft_jobs WHERE tail=?", (prefix[-1],)).fetchone()
+        prev_st = str(prev_st_row[0] or '') if prev_st_row else ''
+        if prev_st == 'generating':
+            db.execute("UPDATE inbox_draft_jobs SET status='superseded_by_new_message' WHERE tail=? AND status='generating'",(prefix[-1],))
+        else:
+            db.execute("UPDATE inbox_draft_jobs SET status='merged_into_next' WHERE tail=? AND status IN ('pending_analysis','waiting_batch')",(prefix[-1],))
         if source!='current':
             db.execute("""UPDATE assistant_read_records SET gpt_status='merged_into_next',
                 pipeline_steps_json=json_insert(pipeline_steps_json,'$[#]',json_object(
                     'step',11,'name','merged_into_next','next_tail',?))
                 WHERE room_id=? AND last_new_event_id=? AND gpt_status IN ('pending_analysis','waiting_batch')""",
                 (ids[-1],rid,prefix[-1]))
+    if created:
+        # Build 4057 #05: Immediately invalidate any older unsent `draft_ready` / `generating` jobs in this room
+        # so an obsolete draft generated before this new message arrived can NEVER be directly sent!
+        has_claims = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='ack_claims'").fetchone())
+        stale_rows = db.execute(
+            "SELECT tail, status FROM inbox_draft_jobs WHERE room=? AND tail<? AND status IN ('draft_ready','generating')",
+            (rid, ids[-1]),
+        ).fetchall()
+        for old_tail, old_st in stale_rows:
+            if has_claims and db.execute("SELECT 1 FROM ack_claims WHERE tail=?", (old_tail,)).fetchone():
+                continue
+            if old_st == 'generating':
+                db.execute(
+                    "UPDATE inbox_draft_jobs SET status='superseded_by_new_message' WHERE tail=? AND status='generating'",
+                    (old_tail,),
+                )
+            elif old_st == 'draft_ready':
+                db.execute(
+                    "UPDATE inbox_draft_jobs SET status='draft_stale' WHERE tail=? AND status='draft_ready'",
+                    (old_tail,),
+                )
     return created
+
+
+def _has_inflight_generating_in_room(db, rid):
+    try:
+        return bool(db.execute("SELECT 1 FROM inbox_draft_jobs WHERE room=? AND status='generating' LIMIT 1", (rid,)).fetchone())
+    except sqlite3.Error:
+        return False
 
 
 def enqueue_current_suffix(db,rid,additions,new_ids):
@@ -814,14 +848,27 @@ def current(db,rid,ids):
     return bool(ids and [(r[0],r[1]) for r in tail[::-1]]==[(eid,'other') for eid in ids] and complete(db,rid))
 
 
-def finish_job(db,tail,status,decision=None,draft=None,*,expected_epoch=None,claimed=False,reason=None):
+def finish_job(db,tail,status,decision=None,draft=None,*,expected_epoch=None,claimed=False,reason=None,only_from_statuses=None):
+    # Build 4058 P0-01: NEVER allow `interrupted_check_manually` to clobber a job that is STILL actively
+    # owned by a live worker thread or JUST completed within the in-process handoff window!
+    if status == 'interrupted_check_manually':
+        r_row = db.execute("SELECT room FROM inbox_draft_jobs WHERE tail=?", (tail,)).fetchone()
+        r_id = int(r_row[0]) if r_row else -1
+        if _is_tail_live_in_process(_db_key(db), tail, r_id):
+            return 'not_claimed'
     guard=''
     args=(status,decision,draft,time.time()+3,tail)
     if expected_epoch is not None:
-        guard=" AND consent_epoch=? AND status "+("='generating'" if claimed else "IN ('pending_analysis','waiting_batch')")
+        guard=" AND consent_epoch=? AND status "+("IN ('generating','superseded_by_new_message')" if claimed else "IN ('pending_analysis','waiting_batch')")
         args+=(expected_epoch,)
+    else:
+        eff_from = tuple(only_from_statuses) if only_from_statuses else (('generating',) if status == 'interrupted_check_manually' else ())
+        if eff_from:
+            marks = ','.join('?' * len(eff_from))
+            guard = f" AND status IN ({marks})"
+            args += eff_from
     with db:
-        if not db.execute('''UPDATE inbox_draft_jobs SET status=?,decision_id=coalesce(?,decision_id),draft_id=?,next_check=?
+        if not db.execute('''UPDATE inbox_draft_jobs SET status=?,decision_id=coalesce(?,decision_id),draft_id=coalesce(?,draft_id),next_check=?
                       WHERE tail=?'''+guard,args).rowcount:
             return 'not_claimed'
         # P0-06: Zero silent drops! Any generation/analysis failure or Keychain block on an active job
@@ -843,12 +890,13 @@ def finish_job(db,tail,status,decision=None,draft=None,*,expected_epoch=None,cla
             ml.sync_from_inbox_job(db, tail, status, reason=reason or status, decision_id=decision, draft_id=draft)
         except Exception:
             pass
-        for rec,raw in db.execute('''SELECT id,pipeline_steps_json FROM assistant_read_records
-                WHERE last_new_event_id=? AND room_id=(SELECT room FROM inbox_draft_jobs WHERE tail=?)''',(tail,tail)).fetchall():
-            steps=[x for x in json.loads(raw) if x.get('step')!=11]
-            steps.append({'step':11,'name':'gpt_analyze_and_draft','ok':bool(draft),'status':status})
-            db.execute('''UPDATE assistant_read_records SET gpt_status=?,decision_id=coalesce(?,decision_id),
-                          draft_id=?,pipeline_steps_json=? WHERE id=?''',(status,decision,draft or '',json.dumps(steps),rec))
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='assistant_read_records'").fetchone():
+            for rec,raw in db.execute('''SELECT id,pipeline_steps_json FROM assistant_read_records
+                    WHERE last_new_event_id=? AND room_id=(SELECT room FROM inbox_draft_jobs WHERE tail=?)''',(tail,tail)).fetchall():
+                steps=[x for x in json.loads(raw) if x.get('step')!=11]
+                steps.append({'step':11,'name':'gpt_analyze_and_draft','ok':bool(draft),'status':status})
+                db.execute('''UPDATE assistant_read_records SET gpt_status=?,decision_id=coalesce(?,decision_id),
+                              draft_id=?,pipeline_steps_json=? WHERE id=?''',(status,decision,draft or '',json.dumps(steps),rec))
     return status
 
 
@@ -906,6 +954,123 @@ def draft_all_risks_enabled(db):
 
 
 def advance(db,job,*,mock=False):
+    tail,rid,raw,created,epoch=job
+    # Build 4057 #04: Per-contact & per-room exclusive execution lock (same contact cannot generate duplicate replies!)
+    db_key = _db_key(db)
+    contact_pid = _resolve_room_person(db, rid)
+    slot_acquired = _acquire_contact_slot(db_key, rid, contact_pid, tail)
+    if not slot_acquired:
+        return 'not_claimed'
+    try:
+        return _advance_inner(db, job, db_key=db_key, contact_pid=contact_pid, mock=mock)
+    finally:
+        _release_contact_slot(db_key, rid, contact_pid, tail)
+
+
+def _collect_superseded_semantic_prefix(db, rid, ids, epoch, created, rule):
+    """Build 4058 P1-01: When earlier unanswered messages in THIS continuous turn were superseded
+    while generating (`draft_stale` / `superseded_by_new_message`, NEVER sent & NEVER claimed),
+    carry them forward into `ids` at analysis time so the new GPT draft understands the complete
+    requirement (e.g. Msg 1 main request + Msg 2/3/4 follow-up constraints) while staying 100%
+    inside `included_event_ids`, same peer, same consent epoch, and zero intervening self replies."""
+    if not ids or not epoch:
+        return []
+    first_id = int(ids[0])
+    frow = db.execute(
+        "SELECT position, author FROM context_events WHERE room=? AND id=? AND position IS NOT NULL",
+        (rid, first_id),
+    ).fetchone()
+    if not frow or frow[0] is None:
+        return []
+    first_pos, first_author = int(frow[0]), frow[1]
+    prev_rows = db.execute(
+        """SELECT id, position, direction, author FROM context_events
+           WHERE room=? AND position IS NOT NULL AND position<?
+           ORDER BY position DESC, id DESC LIMIT 12""",
+        (rid, first_pos),
+    ).fetchall()
+    if not prev_rows:
+        return []
+    # Collect immediately contiguous preceding `other` messages from the EXACT SAME author (stop at any self or other author)
+    contig_ids = []
+    expected_pos = first_pos - 1
+    for peid, ppos, pdir, pauth in prev_rows:
+        if pdir != 'other' or pauth != first_author:
+            break
+        if int(ppos) != expected_pos:
+            break
+        contig_ids.append(int(peid))
+        expected_pos -= 1
+    if not contig_ids:
+        return []
+    contig_ids.reverse()
+
+    # Check excluded memory marks
+    excluded_eids = set()
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='event_memory_marks'").fetchone():
+        marks = ','.join('?' * len(contig_ids))
+        excluded_eids = {
+            int(r[0]) for r in db.execute(
+                f"SELECT event_id FROM event_memory_marks WHERE event_id IN ({marks}) AND flag_type='exclude_ai' AND flag_value=1",
+                tuple(contig_ids),
+            ).fetchall()
+        }
+    has_claims = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='ack_claims'").fetchone())
+    has_receipts = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='real_send_receipts'").fetchone())
+
+    # Only carry over events belonging to superseded / stale / unsent jobs from the SAME consent epoch within 180s!
+    carry = []
+    for peid in reversed(contig_ids):
+        if peid in excluded_eids:
+            break
+        if has_claims and db.execute("SELECT 1 FROM ack_claims WHERE tail=?", (peid,)).fetchone():
+            break
+        jrow = db.execute(
+            """SELECT tail, event_ids, created, status, consent_epoch FROM inbox_draft_jobs
+               WHERE room=? AND consent_epoch=? AND status IN ('draft_stale','superseded_by_new_message','merged_into_next')
+                 AND (tail=? OR event_ids LIKE ?)
+               ORDER BY tail DESC LIMIT 1""",
+            (rid, epoch, peid, f'%{peid}%'),
+        ).fetchone()
+        if not jrow:
+            break
+        jtail, jraw, jcreated, jst, jep = jrow
+        try:
+            jids = [int(x) for x in json.loads(jraw or '[]')]
+        except Exception:
+            break
+        if peid not in jids:
+            break
+        if has_claims and db.execute("SELECT 1 FROM ack_claims WHERE tail=?", (jtail,)).fetchone():
+            break
+        if abs(float(created or 0) - float(jcreated or 0)) > 180.0:
+            break
+        if rule and min(jids) <= int(rule.get('floor') or 0):
+            break
+        if not _grant_covers_job(db, epoch, jcreated, jids):
+            break
+        carry.append(peid)
+    if not carry:
+        return []
+    carry.reverse()
+    joined = carry + list(ids)
+    if len(joined) > 30 or not current(db, rid, joined):
+        return []
+    if has_receipts:
+        # Never carry over any event already referenced in a real sent receipt
+        for rrow in db.execute(
+            "SELECT trigger_event_ids_json FROM real_send_receipts WHERE room_id=? AND is_simulated=0 AND final_status IN ('CONFIRMED_LOCAL','DELIVERED','SUBMITTING','OUTCOME_UNKNOWN')",
+            (rid,),
+        ).fetchall():
+            try:
+                if set(carry).intersection(json.loads(rrow[0] or '[]')):
+                    return []
+            except Exception:
+                pass
+    return carry
+
+
+def _advance_inner(db, job, *, db_key, contact_pid, mock=False):
     import decision_engine as de
     import reply_policy
     import ai_assistant as ai
@@ -924,6 +1089,20 @@ def advance(db,job,*,mock=False):
     ids=json.loads(raw)
     rule=dm.get(db,rid)
     grule=gr.get(db,rid) if not rule else None
+    # Build 4058 P1-01: Semantically carry over immediately preceding superseded/unsent continuous messages
+    # from the same peer & consent epoch so GPT understands the full main requirement + follow-ups!
+    carry_prefix = _collect_superseded_semantic_prefix(db, rid, ids, epoch, created, rule)
+    if carry_prefix:
+        merged_ids = carry_prefix + ids
+        merged_raw = json.dumps(merged_ids)
+        with db:
+            upd = db.execute(
+                "UPDATE inbox_draft_jobs SET event_ids=? WHERE tail=? AND room=? AND status IN ('pending_analysis','waiting_batch') AND event_ids=?",
+                (merged_raw, tail, rid, raw),
+            ).rowcount
+        if upd:
+            ids = merged_ids
+            raw = merged_raw
     if rule and rule['mode'] in ('off','listen'):
         return finish('contact_disabled' if rule['mode']=='off' else 'listen_only')
     if grule and grule['mode'] in ('off','listen'):
@@ -948,8 +1127,25 @@ def advance(db,job,*,mock=False):
     info=db.execute('''SELECT c.kind,i.person,i.sender_type,c.identity_status,c.account_id FROM conversations c
         JOIN context_events e ON e.room=c.id JOIN identities i ON i.id=e.author
         WHERE e.id=? AND c.id=? AND c.platform='dingtalk' ''',(tail,rid)).fetchone()
-    if (not info or info[2]!='human' or info[4]!='default' or info[3] not in ('confirmed','inferred')
-            or not _draft_speaker(db,rid,ids,info[0],info[1])):
+    if not info or info[2]!='human' or info[4]!='default' or info[3] not in ('confirmed','inferred'):
+        return finish('manual_review',reason='identity')
+    if not _draft_speaker(db,rid,ids,info[0],info[1]):
+        if info[0]=='group' and grule and grule['mode'] in ('at_auto','draft') and info[1]:
+            # Speaker is a verified human group member, just not @mentioning self (or @all/@other):
+            # silently finish as record-only without opening a false `identity` manual-review card!
+            q_chk = ','.join('?' * len(ids))
+            spk_rows = db.execute(
+                f"""SELECT e.id, i.id FROM context_events e
+                    JOIN identities i ON i.id=e.author AND i.room=e.room
+                    LEFT JOIN identity_links l ON l.identity_id=i.id
+                    WHERE e.room=? AND e.id IN ({q_chk}) AND e.direction='other'
+                      AND coalesce(e.message_key,'')!='' AND i.sender_type='human'
+                      AND coalesce(l.person_id, i.person)=? AND coalesce(i.auto_link_blocked,0)=0
+                    ORDER BY e.position, e.id""",
+                (int(rid), *ids, int(info[1])),
+            ).fetchall()
+            if [x[0] for x in spk_rows] == list(ids) and len({x[1] for x in spk_rows}) == 1:
+                return finish('group_not_addressed')
         return finish('manual_review',reason='identity')
     if not dm.valid(db,rid,info[1],ids,rule,time.time()):
         return finish('manual_review',reason='changed')
@@ -1010,21 +1206,45 @@ def advance(db,job,*,mock=False):
     if batch.get('event_ids',[])[-1:]!=[tail] or batch.get('person_id')!=info[1]:
         return finish('manual_review',did)
     # Claim durably before crossing the paid API boundary. A crash must never trigger a retry.
+    # Build 4057 #04: Enforce strict single-flight per room, per batch, and per direct contact in the atomic claim!
     with db:
-        claimed=db.execute("""UPDATE inbox_draft_jobs SET status='generating',decision_id=? WHERE tail=?
-            AND consent_epoch=? AND status IN ('pending_analysis','waiting_batch') AND EXISTS
-            (SELECT 1 FROM inbox_draft_consent c JOIN inbox_draft_grants g ON g.epoch=c.epoch
-               WHERE c.enabled=1 AND c.epoch=? AND g.revoked_at IS NULL
-                 AND g.event_floor<? AND g.granted_at<=?) AND EXISTS
-            (SELECT 1 FROM message_decisions WHERE id=? AND room_id=? AND validity_state='valid')""",
-            (did,tail,epoch,epoch,min(ids),created,did,rid)).rowcount
+        db.execute('BEGIN IMMEDIATE')
+        same_person_busy = False
+        if info[0] == 'direct' and info[1]:
+            same_person_busy = bool(db.execute(
+                """SELECT 1 FROM inbox_draft_jobs g
+                   JOIN conversations c ON c.id=g.room AND c.kind='direct'
+                   JOIN context_events ce ON ce.id=g.tail AND ce.room=g.room
+                   JOIN identities ci ON ci.id=ce.author AND ci.room=ce.room
+                   LEFT JOIN identity_links cl ON cl.identity_id=ci.id
+                   WHERE g.status='generating' AND coalesce(cl.person_id, ci.person)=? LIMIT 1""",
+                (int(info[1]),),
+            ).fetchone())
+        if same_person_busy:
+            claimed = 0
+        else:
+            claimed=db.execute("""UPDATE inbox_draft_jobs SET status='generating',decision_id=? WHERE tail=?
+                AND consent_epoch=? AND status IN ('pending_analysis','waiting_batch')
+                AND NOT EXISTS (SELECT 1 FROM inbox_draft_jobs g2 WHERE g2.room=? AND g2.status='generating')
+                AND NOT EXISTS (SELECT 1 FROM inbox_draft_jobs g3 WHERE g3.room=? AND g3.event_ids=? AND g3.tail!=?
+                    AND g3.status IN ('generating','draft_ready','manual_review'))
+                AND EXISTS
+                (SELECT 1 FROM inbox_draft_consent c JOIN inbox_draft_grants g ON g.epoch=c.epoch
+                   WHERE c.enabled=1 AND c.epoch=? AND g.revoked_at IS NULL
+                     AND g.event_floor<? AND g.granted_at<=?) AND EXISTS
+                (SELECT 1 FROM message_decisions WHERE id=? AND room_id=? AND validity_state='valid')""",
+                (did,tail,epoch,rid,rid,raw,tail,epoch,min(ids),created,did,rid)).rowcount
     if not claimed:
         return 'not_claimed'
+    _mark_inflight_generating(db_key, rid, contact_pid or info[1], tail)
     if (not room_allowed() or not current(db,rid,ids) or not _draft_speaker(db,rid,ids,info[0],info[1])
             or (not draft_all_risks and not allowed(decision).get('allow_draft'))):
         return finish('stale_or_incomplete',did,claimed=True)
     class Revocation:
         def is_set(self):
+            st_now = db.execute("SELECT status FROM inbox_draft_jobs WHERE tail=?", (tail,)).fetchone()
+            if st_now and str(st_now[0] or '') == 'superseded_by_new_message':
+                return True
             gate=allowed(decision)
             if draft_all_risks and high_risk_reason:
                 return (not room_allowed() or not _grant_covers_job(db,epoch,created,ids) or not 0<=time.time()-created<=300
@@ -1043,14 +1263,31 @@ def advance(db,job,*,mock=False):
         allow_manual_override=bool(draft_all_risks and (high_risk_reason or row[5] in ('R3','R4'))),
         enforce_decision_gate=not bool(draft_all_risks and (high_risk_reason or row[5] in ('R3','R4'))))
     draft=res.get('draft_id') if res.get('ok') else None
+    # Build 4057 #05: Check supersession / new-message arrival FIRST so an obsolete turn NEVER becomes
+    # `draft_ready`, NEVER opens a bogus `draft_failed` review card, and immediately invalidates its draft!
+    cur_job_st = db.execute("SELECT status FROM inbox_draft_jobs WHERE tail=?", (tail,)).fetchone()
+    superseded_by_new = (not current(db,rid,ids)) or bool(cur_job_st and str(cur_job_st[0] or '') == 'superseded_by_new_message')
     if not draft:
         ec_fail = str(res.get('error_code') or '')
+        if superseded_by_new or ec_fail in ('cancelled', 'stale_new_message'):
+            return finish('draft_stale',did,claimed=True,reason='superseded_by_new_message')
         if ec_fail == 'keychain_confirmation_required' and not res.get('api_called'):
             return finish('keychain_confirmation_required',did,claimed=True,reason='keychain_blocked')
         if high_risk_reason or row[5] in ('R3','R4'):
             return finish('manual_review',did,None,claimed=True,reason=high_risk_reason or 'decision')
         fail_reason = 'timeout_unknown' if ec_fail == 'timeout_outcome_unknown' else 'ai_failed'
         return finish('draft_failed',did,claimed=True,reason=fail_reason)
+    if superseded_by_new:
+        try:
+            with db:
+                db.execute(
+                    "UPDATE ai_reply_drafts SET validity_state='stale_new_message', updated_at=CURRENT_TIMESTAMP "
+                    "WHERE id=? AND room_id=? AND validity_state='valid'",
+                    (str(draft), rid),
+                )
+        except sqlite3.Error:
+            pass
+        return finish('draft_stale',did,draft,claimed=True,reason='superseded_by_new_message')
     # High-risk messages ALWAYS route to manual_review (user clicks Send themselves) — NEVER auto-sent!
     if high_risk_reason or row[5] in ('R3','R4'):
         return finish('manual_review',did,draft,claimed=True,reason=high_risk_reason or 'decision')
@@ -1063,12 +1300,13 @@ def advance(db,job,*,mock=False):
         dialogue=bool(rule and rule['mode']=='natural' and dm.expanded(db,rid,info[1],ids))
         # Build 4052 #1: High/critical drafts or manual-only risk codes ALWAYS route to manual_review
         # (composer fill + popup + review center) — NEVER auto-send, even when draft_all_risks is enabled!
+        _grp_auto = bool(info[0]=='group' and grule and grule['mode'] in ('at_auto','all_auto'))
         if (not out or not str(out[0] or '').strip() or dm.risk([out[0]], db=db)
                 or (not mock and (
                     _sr_chk._draft_risk_blocks_auto_send(out[1], out[2])
                     or not (
                         dm.draft_allowed(db,rid,info[1],ids,did,row[5],out[1],out[2]) if dialogue
-                        else (out[1]=='low' and out[2]=='[]'))))):
+                        else (out[1] in ('low','medium') if _grp_auto else (out[1]=='low' and out[2]=='[]')))))):
             return finish('manual_review',did,draft,claimed=True,reason='output')
         if not mock and rule and rule['mode']=='natural' and ((not dialogue and row[5]!='R1') or not dm.permits(parts,out[0],rule['style'],dialogue=dialogue)):
             return finish('manual_review',did,draft,claimed=True,reason='scope')
@@ -1095,43 +1333,332 @@ def advance(db,job,*,mock=False):
 
 
 _worker=None
+_room_worker_lock=threading.Lock()
+_pool_cond=threading.Condition(_room_worker_lock)
+_room_threads={}
+_pool_workers=set()
+_pending_rooms=OrderedDict()  # (db_key, room_id) -> {'path': Path, 'room': int, 'person_id': Optional[int]}
+_active_rooms=set()           # (db_key, room_id)
+_active_persons=set()         # (db_key, person_id)
+_inflight_tails={}            # (db_key, tail) -> {'room': int, 'person_id': Optional[int], 'thread': Thread, 'generating': bool, 'started_at': float}
+_recently_finished_tails={}   # (db_key, tail) -> finished_monotonic_ts (P0-01 race guard!)
+_pool_active_count=0
+_pool_peak_concurrency=0
+MAX_ROOM_WORKERS=4
+
+
+def _db_key(db):
+    try:
+        rows = db.execute('PRAGMA database_list').fetchall()
+        p = str(rows[0][2] or '').strip() if rows else ''
+        if p:
+            return str(Path(p).resolve())
+    except Exception:
+        pass
+    return f':mem:{id(db)}'
+
+
+def _resolve_room_person(db, room_id):
+    """Resolve the confirmed direct-chat peer person_id for per-contact exclusivity (None for group/unknown)."""
+    try:
+        ck = db.execute("SELECT kind FROM conversations WHERE id=?", (int(room_id),)).fetchone()
+        if not ck or ck[0] != 'direct':
+            return None
+        row = db.execute(
+            """SELECT coalesce(l.person_id, i.person) FROM identities i
+               LEFT JOIN identity_links l ON l.identity_id=i.id
+               WHERE i.room=? AND i.sender_type!='self' AND coalesce(l.person_id, i.person) IS NOT NULL
+               ORDER BY i.id ASC LIMIT 1""",
+            (int(room_id),),
+        ).fetchone()
+        if row and row[0] is not None:
+            return int(row[0])
+        # Fallback to dm_preferences if identities table isn't populated (e.g. minimal unit test DBs)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='dm_preferences'").fetchone():
+            prow = db.execute("SELECT person FROM dm_preferences WHERE room=?", (int(room_id),)).fetchone()
+            if prow and prow[0] is not None:
+                return int(prow[0])
+    except Exception:
+        pass
+    return None
+
+
+def _acquire_contact_slot(db_key, room_id, person_id, tail):
+    me = threading.current_thread()
+    rk = (db_key, int(room_id))
+    pk = (db_key, int(person_id)) if person_id is not None else None
+    tk = (db_key, int(tail))
+    with _room_worker_lock:
+        # Clean dead-thread entries defensively
+        for k, info in list(_inflight_tails.items()):
+            if not info['thread'].is_alive():
+                _inflight_tails.pop(k, None)
+        # Re-entrant inside the same worker thread is allowed (pool worker already holds room/person slot)
+        cur_owner = _inflight_tails.get(tk)
+        if cur_owner and cur_owner['thread'] is not me and cur_owner['thread'].is_alive():
+            return False
+        for k, info in _inflight_tails.items():
+            if info['thread'] is me or not info['thread'].is_alive():
+                continue
+            if k[0] != db_key:
+                continue
+            if info['room'] == int(room_id):
+                return False
+            if person_id is not None and info.get('person_id') == int(person_id):
+                return False
+        _inflight_tails[tk] = {
+            'room': int(room_id),
+            'person_id': int(person_id) if person_id is not None else None,
+            'thread': me,
+            'generating': False,
+            'started_at': time.time(),
+        }
+        return True
+
+
+def _mark_inflight_generating(db_key, room_id, person_id, tail):
+    tk = (db_key, int(tail))
+    me = threading.current_thread()
+    with _room_worker_lock:
+        _inflight_tails[tk] = {
+            'room': int(room_id),
+            'person_id': int(person_id) if person_id is not None else None,
+            'thread': me,
+            'generating': True,
+            'started_at': time.time(),
+        }
+
+
+def _release_contact_slot(db_key, room_id, person_id, tail):
+    tk = (db_key, int(tail))
+    me = threading.current_thread()
+    now_m = time.monotonic()
+    with _room_worker_lock:
+        info = _inflight_tails.get(tk)
+        if info and info['thread'] is me:
+            _recently_finished_tails[tk] = now_m
+            _inflight_tails.pop(tk, None)
+        # Prune old tombstones (> 5s)
+        for old_k, old_t in list(_recently_finished_tails.items()):
+            if now_m - old_t > 5.0:
+                _recently_finished_tails.pop(old_k, None)
+        _pool_cond.notify_all()
+
+
+def _is_tail_live_in_process(db_key, tail, room_id):
+    """Build 4057/4058 P0-01: True when this process has a live worker actively owning `tail` or `room_id`,
+    or `tail` JUST finished cleanly within the 1.5s completion handoff window."""
+    now_m = time.monotonic()
+    with _room_worker_lock:
+        info = _inflight_tails.get((db_key, int(tail)))
+        if info and info['thread'].is_alive():
+            return True
+        fin_ts = _recently_finished_tails.get((db_key, int(tail)))
+        if fin_ts is not None and (now_m - fin_ts) < 1.5:
+            return True
+        if (db_key, int(room_id)) in _active_rooms:
+            th = _room_threads.get(int(room_id))
+            if th is not None and th.is_alive():
+                return True
+        return False
+
+
+def get_pool_stats():
+    with _room_worker_lock:
+        alive_workers = sum(1 for t in _pool_workers if t.is_alive())
+        return {
+            'max_workers': MAX_ROOM_WORKERS,
+            'alive_workers': alive_workers,
+            'active_count': _pool_active_count,
+            'peak_concurrency': _pool_peak_concurrency,
+            'pending_rooms': len(_pending_rooms),
+            'active_rooms': len(_active_rooms),
+            'active_persons': len(_active_persons),
+            'inflight_tails': len(_inflight_tails),
+        }
+
+
+def reset_pool_stats():
+    global _pool_peak_concurrency
+    with _room_worker_lock:
+        _pool_peak_concurrency = _pool_active_count
+
+
+def wait_for_pool(timeout=15.0):
+    deadline = time.time() + float(timeout)
+    with _pool_cond:
+        while time.time() < deadline:
+            alive = [t for t in _pool_workers if t.is_alive()]
+            if not alive and not _pending_rooms and not _active_rooms:
+                return True
+            rem = max(0.01, min(0.1, deadline - time.time()))
+            _pool_cond.wait(timeout=rem)
+        return not any(t.is_alive() for t in _pool_workers) and not _pending_rooms and not _active_rooms
+
+
+def _pool_worker_loop():
+    """Build 4057 #02/#03/#04: Single global bounded concurrency worker (strictly <= MAX_ROOM_WORKERS=4).
+    Drains queued rooms fairly while enforcing strict per-room & per-contact exclusivity."""
+    global _pool_active_count, _pool_peak_concurrency
+    me = threading.current_thread()
+    try:
+        while True:
+            picked = None
+            with _pool_cond:
+                while True:
+                    # Pick the first pending room whose room & person_id are both idle
+                    for key, item in list(_pending_rooms.items()):
+                        db_k, rid = key
+                        pid = item.get('person_id')
+                        if key in _active_rooms:
+                            continue
+                        if pid is not None and (db_k, pid) in _active_persons:
+                            continue
+                        picked = _pending_rooms.pop(key)
+                        _active_rooms.add(key)
+                        _room_threads[rid] = me
+                        if pid is not None:
+                            _active_persons.add((db_k, pid))
+                        _pool_active_count += 1
+                        if _pool_active_count > _pool_peak_concurrency:
+                            _pool_peak_concurrency = _pool_active_count
+                        break
+                    if picked is not None:
+                        break
+                    # If nothing runnable right now, check if there are pending rooms waiting on an active person
+                    if _pending_rooms and _active_rooms:
+                        _pool_cond.wait(timeout=0.05)
+                        continue
+                    # Queue fully empty -> retire this pool thread cleanly!
+                    _pool_workers.discard(me)
+                    _pool_cond.notify_all()
+                    return
+
+            db_k = picked['db_key']
+            rid = picked['room']
+            pid = picked.get('person_id')
+            db_path = picked['path']
+            con = None
+            requeue_needed = False
+            try:
+                con = sqlite3.connect(db_path.as_uri() + '?mode=rw', uri=True, timeout=5)
+                con.execute('PRAGMA foreign_keys=ON')
+                # Drain all due jobs for this room in ascending tail order; re-query after each job
+                # so newly merged/arrived continuous messages run immediately after an old job goes stale!
+                for _ in range(32):
+                    rjobs = con.execute(
+                        """SELECT tail,room,event_ids,created,consent_epoch FROM inbox_draft_jobs
+                           WHERE room=? AND status IN ('pending_analysis','waiting_batch') AND next_check<=?
+                           ORDER BY tail ASC""",
+                        (rid, time.time()),
+                    ).fetchall()
+                    if not rjobs:
+                        break
+                    progressed = False
+                    for job in rjobs:
+                        try:
+                            st_res = advance(con, job)
+                            if st_res not in ('waiting_batch', 'not_claimed'):
+                                progressed = True
+                        except Exception:
+                            try:
+                                con.rollback()
+                            except Exception:
+                                pass
+                            finish_job(con, job[0], 'analysis_error', expected_epoch=job[4], reason='ai_failed')
+                            progressed = True
+                    if not progressed:
+                        break
+            except Exception:
+                pass
+            finally:
+                if con is not None:
+                    try:
+                        con.close()
+                    except Exception:
+                        pass
+                with _pool_cond:
+                    _active_rooms.discard((db_k, rid))
+                    if _room_threads.get(rid) is me:
+                        _room_threads.pop(rid, None)
+                    if pid is not None:
+                        _active_persons.discard((db_k, pid))
+                    _pool_active_count = max(0, _pool_active_count - 1)
+                    _pool_cond.notify_all()
+    finally:
+        with _pool_cond:
+            _pool_workers.discard(me)
+            _pool_cond.notify_all()
 
 
 def start_worker(db):
+    """Build 4057 (#01/#02/#03/#04/#06): Global bounded concurrency pool (<= MAX_ROOM_WORKERS=4).
+    - NEVER mis-marks live in-flight `generating` jobs as `interrupted_check_manually`!
+    - Enforces a true global concurrency cap of 4 across all repeated calls & 20+ contacts!
+    - Scans ALL due rooms (no LIMIT 12 starvation when leading jobs are invalid/busy)!
+    - Guarantees strict per-room & per-contact exclusivity!
+    """
     global _worker
     install(db)
+    db_k = _db_key(db)
+
+    # Build 4057/4058 P0-01: ONLY mark genuinely orphaned `generating` jobs (no live in-process worker AND
+    # still strictly `status='generating'` in SQLite CAS!) — NEVER overwrite an already-completed draft!
+    for tail, rid in db.execute("SELECT tail, room FROM inbox_draft_jobs WHERE status='generating'").fetchall():
+        if _is_tail_live_in_process(db_k, tail, rid):
+            continue
+        finish_job(db, tail, 'interrupted_check_manually', only_from_statuses=('generating',))
+
+    # Build 4057 #03: Scan ALL distinct due rooms (no LIMIT 12 cutoff that starves later valid rooms!)
+    room_rows = db.execute(
+        """SELECT room, min(next_check) AS first_due FROM inbox_draft_jobs
+           WHERE status IN ('pending_analysis','waiting_batch') AND next_check<=?
+           GROUP BY room
+           ORDER BY first_due ASC, room ASC""",
+        (time.time(),),
+    ).fetchall()
+    if not room_rows:
+        return
+
+    raw_path = db.execute('PRAGMA database_list').fetchone()[2]
+    if not raw_path:
+        return
+    path = Path(raw_path)
+
+    enqueued_any = False
+    with _pool_cond:
+        # Prune any dead pool threads
+        for t in list(_pool_workers):
+            if not t.is_alive():
+                _pool_workers.discard(t)
+
+        for rid, _first_due in room_rows:
+            rid = int(rid)
+            key = (db_k, rid)
+            if key in _active_rooms or key in _pending_rooms:
+                continue
+            pid = _resolve_room_person(db, rid)
+            _pending_rooms[key] = {'db_key': db_k, 'path': path, 'room': rid, 'person_id': pid}
+            enqueued_any = True
+
+        # Spawn pool worker threads strictly up to MAX_ROOM_WORKERS globally!
+        need = min(MAX_ROOM_WORKERS, len(_pending_rooms) + len(_active_rooms)) - len(_pool_workers)
+        for _ in range(max(0, need)):
+            if len(_pool_workers) >= MAX_ROOM_WORKERS:
+                break
+            t = threading.Thread(target=_pool_worker_loop, name=f'inbox-draft-pool-{len(_pool_workers)+1}', daemon=True)
+            _pool_workers.add(t)
+            t.start()
+        _pool_cond.notify_all()
+        has_work = bool(_pool_workers or _pending_rooms or _active_rooms)
+
+    if not has_work:
+        return
     if _worker and _worker.is_alive():
         return
-    for (tail,) in db.execute("SELECT tail FROM inbox_draft_jobs WHERE status='generating'").fetchall():
-        finish_job(db,tail,'interrupted_check_manually')
-    jobs=db.execute("""SELECT tail,room,event_ids,created,consent_epoch FROM inbox_draft_jobs
-        WHERE status IN ('pending_analysis','waiting_batch') AND next_check<=? ORDER BY next_check, room LIMIT 12""",(time.time(),)).fetchall()
-    if not jobs:
-        return
-    # P0-04: Fair multi-contact round-robin interleaving so 1 active room never starves contacts B & C
-    by_room = {}
-    for j in jobs:
-        by_room.setdefault(j[1], []).append(j)
-    fair_jobs = []
-    while by_room:
-        for rk in list(by_room.keys()):
-            fair_jobs.append(by_room[rk].pop(0))
-            if not by_room[rk]:
-                del by_room[rk]
-    path=Path(db.execute('PRAGMA database_list').fetchone()[2])
-    def run():
-        con=sqlite3.connect(path.as_uri()+'?mode=rw',uri=True,timeout=5)
-        try:
-            con.execute('PRAGMA foreign_keys=ON')
-            for job in fair_jobs:
-                try:
-                    advance(con,job)
-                except Exception:
-                    con.rollback()
-                    finish_job(con,job[0],'analysis_error',expected_epoch=job[4],reason='ai_failed')
-        finally:
-            con.close()
-    _worker=threading.Thread(target=run,name='inbox-draft',daemon=True)
+    def _join_pool():
+        wait_for_pool(timeout=120.0)
+    _worker = threading.Thread(target=_join_pool, name='inbox-draft', daemon=True)
     _worker.start()
 
 
@@ -1187,9 +1714,27 @@ def reconcile_historical_abnormal_drafts(db, *, now_ts=None, expire_sec=180.0):
             if crow:
                 claim_outcome = str(crow[0] or '')
         if claim_outcome in ('CONFIRMED_LOCAL', 'DELIVERED'):
+            try:
+                _ml.sync_from_inbox_job(db, tail, 'auto_replied', reason=claim_outcome, now_ts=ts)
+            except Exception:
+                pass
             rep['already_replied'].append({'room_id': room, 'tail': tail, 'outcome': claim_outcome})
             continue
-        if claim_outcome == 'claimed':
+        if claim_outcome in ('OUTCOME_UNKNOWN', 'MANUAL_ACTION_REQUIRED'):
+            try:
+                _ml.sync_from_inbox_job(db, tail, 'send_uncertain', reason=claim_outcome, now_ts=ts)
+            except Exception:
+                pass
+            continue
+        # A claimed round belongs to the sender. An expired draft is not evidence
+        # that it is safe to create a second manual send path.
+        if claim_outcome in ('CANCELLED','BLOCKED') and status=='draft_ready':
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='real_send_receipts'").fetchone():
+                stopped=db.execute('''SELECT r.receipt_id FROM real_send_receipts r
+                    JOIN ack_claims a ON a.task=r.task_id AND a.outcome=r.final_status
+                    WHERE a.tail=? AND r.room_id=? AND r.is_simulated=0''',(tail,room)).fetchall()
+                if len(stopped)==1:_ml.record_stopped_send(db,tail,stopped[0][0])
+        if claim_outcome is not None:
             continue
 
         if room not in room_latest_cache:
@@ -1252,7 +1797,9 @@ def reconcile_historical_abnormal_drafts(db, *, now_ts=None, expire_sec=180.0):
             elif is_latest_incoming and (is_expired or draft_blocked or dec_manual):
                 rev_reason = 'risk' if (draft_blocked or dec_manual) else 'review_draft'
                 with db:
-                    db.execute("UPDATE inbox_draft_jobs SET status='manual_review' WHERE tail=? AND status='draft_ready'", (tail,))
+                    db.execute('BEGIN IMMEDIATE')
+                    if has_claims and db.execute('SELECT 1 FROM ack_claims WHERE tail=?',(tail,)).fetchone():continue
+                    if not db.execute("UPDATE inbox_draft_jobs SET status='manual_review' WHERE tail=? AND status='draft_ready'", (tail,)).rowcount:continue
                     db.execute(
                         "INSERT OR IGNORE INTO inbox_review(tail,room,reason,opened) VALUES(?,?,?,?)",
                         (tail, room, rev_reason, ts),

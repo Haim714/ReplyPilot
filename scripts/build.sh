@@ -7,3 +7,8 @@ mkdir -p "$out/MacOS"
 cp ../../packaging/workbench.Info.plist "$out/Info.plist"
 clang -fobjc-arc -O2 -framework Cocoa -framework Carbon -framework Security \
   -framework ApplicationServices -framework QuartzCore -lsqlite3 workbench4.m -o "$out/MacOS/信笺助手"
+# The offline suites check these binaries exist, but do not switch live chats.
+for helper in session_switch bottom_geometry_probe window_recovery; do
+  clang -fobjc-arc -O2 -framework Cocoa -framework Carbon -framework Security \
+    -framework ApplicationServices -lsqlite3 "$helper.m" -o "$helper"
+done

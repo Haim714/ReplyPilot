@@ -46,6 +46,14 @@ sys.path.insert(0, str(V4_DIR))
 import ai_assistant as AA
 import ai_context as AI
 import auto_sync
+
+
+# 逻辑增量 4062/4063: deterministic AX bottom probe stub scoped strictly inside main() (NEVER mutates on import!).
+def _test_independent_bottom_probe(expected_room_title=None):
+    return {'ok': True, 'independent_bottom_evidence': True, 'reason': 'test_ax_content_bottom_geometry',
+            'jump_hint': False, 'has_content_geometry': True, 'at_bottom_geometry': True,
+            'room': expected_room_title or ''}
+
 import background_sync as BGS
 import contacts as CT
 import decision_engine as DE

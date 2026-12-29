@@ -464,6 +464,17 @@ def is_blocking_review(db, room, tail, reason, opened, *, now_ts=None):
     return True
 
 
+def blocking_uncertain_review(db, room, tail=-1):
+    """Return True ONLY if this room has an unhandled `send_uncertain` review (outcome genuinely unknown).
+    Used when user enabled `draft_all_risks` (high-risk review popup does not freeze later low-risk messages)."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_review'").fetchone():
+        return False
+    return bool(db.execute(
+        "SELECT 1 FROM inbox_review WHERE room=? AND tail!=? AND handled IS NULL AND reason='send_uncertain' LIMIT 1",
+        (int(room), int(tail)),
+    ).fetchone())
+
+
 def prior_review(db, room, tail, *, now_ts=None):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_review'").fetchone():
         return False
@@ -530,7 +541,7 @@ def draft_allowed(db,room,person,ids,did,level,output_level,raw):
     if not isinstance(codes,list) or not all(isinstance(x,str) for x in codes):return False
     allowed={r[0] for r in db.execute('SELECT risk_code FROM decision_risks WHERE decision_id=?',(did,))}
     if 'uncertain_relative_date' in allowed:allowed.add('relative_date_time_uncertain')
-    return (output_level in ('low', 'medium') and not codes) or (output_level=='high' and bool(codes)
+    return (output_level in ('low', 'medium') and (not codes or set(codes)<=allowed|{'decision_risk_r2'})) or (output_level=='high' and bool(codes)
         and set(codes)<=allowed|{'decision_risk_r2'})
 
 

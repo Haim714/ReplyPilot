@@ -7,7 +7,7 @@
 
 #include <sys/stat.h>
 
-#define XINJIAN_POPUP_BUILD "4054"
+#define XINJIAN_POPUP_BUILD "4059"
 static NSString *const kPopupRefreshNotif = @"app.replypilot.desktop.review_popup.refresh";
 static NSString *const kLockFile = @"app.replypilot.desktop.review_popup.lock";
 static NSString *const kMetaFile = @"/tmp/replypilot_review_popup.meta";
@@ -421,6 +421,16 @@ static double cardsFileMtime(void) {
     self.sendBtn.hidden = YES;
 
     [[NSDistributedNotificationCenter defaultCenter] addObserver:self selector:@selector(reloadCards:) name:kPopupRefreshNotif object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+    signal(SIGUSR1, SIG_IGN);
+    static dispatch_source_t sigSrc = nil;
+    sigSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0, dispatch_get_main_queue());
+    if (sigSrc) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_source_set_event_handler(sigSrc, ^{
+            [weakSelf reloadCards:[NSNotification notificationWithName:kPopupRefreshNotif object:nil]];
+        });
+        dispatch_resume(sigSrc);
+    }
     writePopupMeta();
     [NSTimer scheduledTimerWithTimeInterval:4.0 target:self selector:@selector(periodicCheck:) userInfo:nil repeats:YES];
     [self reloadCards:nil];
@@ -437,6 +447,12 @@ int main(int argc, char **argv) {
         int fd = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK) {
             [[NSDistributedNotificationCenter defaultCenter] postNotificationName:kPopupRefreshNotif object:nil userInfo:nil deliverImmediately:YES];
+            NSData *md = [NSData dataWithContentsOfFile:kMetaFile];
+            if (md.length) {
+                NSDictionary *mj = [NSJSONSerialization JSONObjectWithData:md options:0 error:nil];
+                int existingPid = [mj isKindOfClass:NSDictionary.class] ? [mj[@"pid"] intValue] : 0;
+                if (existingPid > 0 && existingPid != getpid()) kill(existingPid, SIGUSR1);
+            }
             close(fd);
             return 0;
         }

@@ -1321,6 +1321,28 @@ def advance_countdown_tasks(
                 f for f in (pre_mid.get('failed_checks') or [])
                 if (f.get('code') in early_codes) or str(f.get('code') or '').startswith('policy_denied:')
             ]
+            # Phase 6 P0-01 + Build 4058 P1-03: a minimized DingTalk window must interrupt the countdown ONLY when
+            # the guarded window restorer cannot safely restore it (idle/foreground_assisted); after restore,
+            # IMMEDIATELY refresh live window + chat-bottom evidence so `bottom_evidence_trusted` is re-verified!
+            if hit_early and all(str(f.get('code') or '') in ('window_minimized', 'bottom_evidence_missing') for f in hit_early) and any(str(f.get('code') or '') == 'window_minimized' for f in hit_early) and not db.in_transaction:
+                try:
+                    import window_recovery as _wr
+                    rec = _wr.attempt_restore(db, now_ts=ts)
+                    if rec.get('ok'):
+                        if live_health is not None:
+                            live_health['window_recovery_status'] = {k: v for k, v in rec.items() if k not in ('env', 'restore_call')}
+                            _wr.refresh_post_restore_evidence(db, live_health, room_id=rid, now_ts=ts)
+                        ad_st_mid, _ = _overlay_readonly_dingtalk_state(db, task, ad_mid, {}, live_health, ts)
+                        pre_mid = SG.run_preflight_revalidation(
+                            db, t_chk, adapter_state=ad_st_mid, now_ts=ts,
+                            other_room_markers=other_room_markers,
+                        )
+                        hit_early = [
+                            f for f in (pre_mid.get('failed_checks') or [])
+                            if (f.get('code') in early_codes) or str(f.get('code') or '').startswith('policy_denied:')
+                        ]
+                except Exception:
+                    pass
             if hit_early:
                 f0 = hit_early[0]
                 ok_c, _ = _transition_task_cas(
@@ -2088,7 +2110,9 @@ def get_control_center_status(db, *, platform='dingtalk', account_id='default', 
 
 
 def _load_freshest_health_dict():
-    """S0-04 (Build 4030): Read the freshest `.sync-health` across db_dir and V4_DIR (read-only, zero PII)."""
+    """S0-04 (Build 4030) + P0-02: Read the freshest consistent `.sync-health` across db_dir and V4_DIR
+    (read-only, zero PII). Ranks by (snapshot_seq, heartbeat) when both files are within 2s so a
+    lagging copy can never shadow a newer verified atomic snapshot."""
     cands = []
     try:
         db_h = Path(config.db_path()).parent / '.sync-health'
@@ -2096,20 +2120,34 @@ def _load_freshest_health_dict():
     except Exception:
         pass
     cands.append(V4_DIR / '.sync-health')
-    best = {}
-    best_hb = -1.0
+    parsed = []
     for p in cands:
         try:
             if p and p.is_file():
                 d = json.loads(p.read_text(encoding='utf-8'))
                 if isinstance(d, dict):
-                    hb = float(d.get('heartbeat') or 0.0)
-                    if hb > best_hb:
-                        best_hb = hb
-                        best = d
+                    parsed.append(d)
         except Exception:
             continue
-    return best
+    if not parsed:
+        return {}
+    if len(parsed) == 1:
+        return parsed[0]
+    def _rank(d):
+        hb = float(d.get('heartbeat') or 0.0)
+        seq = int(d.get('snapshot_seq') or 0)
+        ver = 1 if (d.get('account_verified') and d.get('live_account_verified') and d.get('session_verified')) else 0
+        return (hb, seq, ver)
+    # If two files have heartbeats within 1.5s, prefer higher snapshot_seq (atomic verified version), then verified flag.
+    parsed.sort(key=_rank, reverse=True)
+    a, b = parsed[0], parsed[1]
+    hb_a = float(a.get('heartbeat') or 0.0)
+    hb_b = float(b.get('heartbeat') or 0.0)
+    seq_a = int(a.get('snapshot_seq') or 0)
+    seq_b = int(b.get('snapshot_seq') or 0)
+    if abs(hb_a - hb_b) <= 1.5 and seq_b > seq_a:
+        return b
+    return a
 
 
 def evaluate_phase5_readiness(db, *, health_dict=None, app_plist_path=None, now_ts=None):

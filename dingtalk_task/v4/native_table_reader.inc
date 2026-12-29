@@ -1,0 +1,134 @@
+// Cocoa DingTalk: only read the transcript under the conversation header, never AXList previews.
+static CGRect ntBox(id e){return boxOf((__bridge AXUIElementRef)e);}
+static id ntAttr(id e,CFStringRef key){return attr((__bridge AXUIElementRef)e,key);}
+static NSString *ntText(id e,CFStringRef key){id v=ntAttr(e,key);return [v isKindOfClass:NSString.class]?trim(v):@"";}
+static void ntCollect(id e,NSInteger depth,NSMutableArray *areas,NSMutableArray *lists,NSMutableArray *titles,int *budget){
+ if(depth>18||--*budget<0)return;
+ NSString *r=roleOf(e);
+ if([r isEqual:@"AXList"]){if([ntAttr(e,kAXSelectedChildrenAttribute) count]==1)[lists addObject:e];return;}
+ if([r isEqual:@"AXScrollArea"]){[areas addObject:e];return;}
+ if([r isEqual:@"AXStaticText"]){[titles addObject:e];return;}
+ if([@[@"AXTable",@"AXRow",@"AXOutline",@"AXWebArea",@"AXButton",@"AXTextArea",@"AXMenu"] containsObject:r])return;
+ for(id child in children(e))ntCollect(child,depth+1,areas,lists,titles,budget);
+}
+static NSString *ntSelected(id list){
+ NSArray *a=ntAttr(list,kAXSelectedChildrenAttribute);
+ if(a.count!=1||![roleOf(a.firstObject) isEqual:@"AXRow"])return nil;
+ return ntText(a.firstObject,kAXDescriptionAttribute);
+}
+static BOOL ntVisible(CGRect b,CGRect view){
+ return b.size.width>0&&b.size.height>0&&CGRectContainsRect(CGRectInset(view,-2,-2),b);
+}
+// The first complete text can sit below an avatar clipped by the top edge.
+// Only use that image as directional evidence; never relax text visibility.
+static BOOL ntAvatarVisible(CGRect b,CGRect view){
+ if(b.size.width<24||b.size.width>54||fabs(b.size.width-b.size.height)>=2)return NO;
+ if(CGRectGetMinX(b)<CGRectGetMinX(view)||CGRectGetMaxX(b)>CGRectGetMaxX(view))return NO;
+ CGFloat clipped=MAX(0,CGRectGetMinY(view)-CGRectGetMinY(b));
+ return clipped<=MIN(24,b.size.height*.6)&&CGRectGetMaxY(b)<=CGRectGetMaxY(view)+2;
+}
+static NSDictionary *ntPage(id win){
+ NSMutableArray *areas=[NSMutableArray array],*lists=[NSMutableArray array],*titles=[NSMutableArray array];int budget=6000;
+ ntCollect(win,0,areas,lists,titles,&budget);if(budget<=0)return nil;
+ id table=nil,viewport=nil;
+ for(id a in areas){CGRect b=ntBox(a);if(b.size.width<220||b.size.height<160)continue;
+  for(id c in children(a))if([roleOf(c) isEqual:@"AXTable"]&&fabs(ntBox(c).origin.x-b.origin.x)<6&&fabs(ntBox(c).size.width-b.size.width)<24){if(table)return nil;table=c;viewport=a;}}
+ if(!table)return nil;
+ CGRect frame=ntBox(viewport);id matchedList=nil,header=nil,editor=nil;NSString *room=nil;
+ for(id l in lists){CGRect b=ntBox(l);if(fabs(CGRectGetMaxX(b)-frame.origin.x)>24||b.size.height<150)continue;
+  NSString *name=ntSelected(l);if(!name.length||name.length>128)continue;
+  for(id t in titles){CGRect z=ntBox(t);CGFloat gap=frame.origin.y-CGRectGetMaxY(z);
+   if(gap<0||gap>80||z.origin.x<frame.origin.x||CGRectGetMaxX(z)>CGRectGetMaxX(frame)||![ntText(t,kAXValueAttribute) isEqual:name])continue;
+   if(header)return nil;header=t;room=name;matchedList=l;}}
+ if(!room.length)return nil;
+ for(id a in areas){CGRect b=ntBox(a);CGFloat gap=b.origin.y-CGRectGetMaxY(frame);
+  if(gap < -3||gap>160||fabs(CGRectGetMidX(b)-CGRectGetMidX(frame))>50||b.size.width<frame.size.width*.55)continue;
+  for(id c in children(a))if([roleOf(c) isEqual:@"AXTextArea"]){if(editor)return nil;editor=c;}}
+ if(!editor)return nil;
+ NSArray *items=children(table);if(!items.count||items.count>20000)return nil;
+ NSMutableArray *avatars=[NSMutableArray array],*texts=[NSMutableArray array],*senderBtns=[NSMutableArray array],*rows=[NSMutableArray array];
+ for(id c in items){NSString *role=roleOf(c);CGRect b=ntBox(c);
+  if([role isEqual:@"AXImage"]&&ntAvatarVisible(b,frame)){
+   CGFloat left=b.origin.x-frame.origin.x,right=CGRectGetMaxX(frame)-CGRectGetMaxX(b);
+   if(MIN(left,right)>=0&&MIN(left,right)<28)[avatars addObject:@{ @"box":[NSValue valueWithRect:b],@"own":@(right<left)}];
+  }else if(!ntVisible(b,frame))continue;
+  else if([role isEqual:@"AXTextArea"]){[texts addObject:c];}
+  else if([role isEqual:@"AXButton"]&&b.size.width>=12&&b.size.height>=12&&b.size.height<=28&&b.origin.x<frame.origin.x+frame.size.width*.55){
+   NSString *sname=ntText(c,kAXTitleAttribute);
+   if(sname.length>=1&&sname.length<=48)[senderBtns addObject:@{@"box":[NSValue valueWithRect:b],@"name":sname}];
+  }
+  else if([role isEqual:@"AXStaticText"]&&fabs(CGRectGetMidX(b)-CGRectGetMidX(frame))<10){NSString *s=ntText(c,kAXValueAttribute);if(timeLabel(s))[rows addObject:@{@"text":s,@"anchor":@YES,@"y":@(b.origin.y)}];}
+ }
+ NSMutableSet *used=[NSMutableSet set];
+ for(id t in texts){CGRect b=ntBox(t);NSString *body=ntText(t,kAXValueAttribute);if(!body.length)continue;
+  NSNumber *side=nil;
+  CGRect matchedAv=CGRectZero;
+  for(NSDictionary *a in avatars){CGRect ab=[a[@"box"] rectValue];BOOL own=[a[@"own"] boolValue];
+   CGFloat gap=own?ab.origin.x-CGRectGetMaxX(b):b.origin.x-CGRectGetMaxX(ab);
+   CGFloat dy=b.origin.y-ab.origin.y;
+   if(dy< -5||dy>62||gap<6||gap>54)continue;
+   if(side&&side.boolValue!=own)return nil;side=a[@"own"];matchedAv=ab;
+  }
+  if(!side){
+   // Quote-reply / multi-line header bubble: reply text can sit 63..220px below its own avatar.
+   // Only bind when NO other message's avatar sits vertically between that avatar and this text!
+   CGFloat bestDy=9999;
+   for(NSDictionary *a in avatars){CGRect ab=[a[@"box"] rectValue];BOOL own=[a[@"own"] boolValue];
+    CGFloat gap=own?ab.origin.x-CGRectGetMaxX(b):b.origin.x-CGRectGetMaxX(ab);
+    CGFloat dy=b.origin.y-ab.origin.y;
+    if(dy<=62||dy>220||gap<6||gap>54)continue;
+    BOOL blocked=NO;
+    for(NSDictionary *other in avatars){
+     CGRect ob=[other[@"box"] rectValue];
+     if(ob.origin.y>ab.origin.y+12&&ob.origin.y<=b.origin.y+5){blocked=YES;break;}
+    }
+    if(blocked)continue;
+    if(dy<bestDy){bestDy=dy;side=a[@"own"];matchedAv=ab;}
+   }
+  }
+  if(!side){
+   // Skip top-edge clipped bubbles (<70px from top) AND centered non-bubble system/card widgets
+   // (neither left-aligned nor right-aligned) so a single rich card never blinds the whole room.
+   CGFloat leftM=b.origin.x-frame.origin.x, rightM=CGRectGetMaxX(frame)-CGRectGetMaxX(b);
+   if(b.origin.y - frame.origin.y < 70 || (leftM > 90 && rightM > 90))continue;
+   return nil;
+  }
+  if([used containsObject:@(b.origin.y)])continue;
+  [used addObject:@(b.origin.y)];
+  NSString *sender=side.boolValue?@"我":@"身份未确认";
+  if(!side.boolValue&&senderBtns.count){
+   NSString *hitName=nil;
+   for(NSDictionary *sb in senderBtns){
+    CGRect sbox=[sb[@"box"] rectValue];
+    CGFloat sdx=sbox.origin.x-CGRectGetMaxX(matchedAv);
+    CGFloat sdy=fabs(sbox.origin.y-matchedAv.origin.y);
+    if(sdx>=-2&&sdx<=40&&sdy<=14&&CGRectGetMaxY(sbox)<=b.origin.y+6){
+     if(hitName&&![hitName isEqual:sb[@"name"]]){hitName=nil;break;}
+     hitName=sb[@"name"];
+    }
+   }
+   if(hitName.length)sender=hitName;
+  }
+  [rows addObject:@{@"row":t,@"text":body,@"own":side,@"sender":sender,@"box":[NSValue valueWithRect:b],@"y":@(b.origin.y)}];
+ }
+ if(!used.count||![ntSelected(matchedList) isEqual:room]||![ntText(header,kAXValueAttribute) isEqual:room]||!CGRectEqualToRect(ntBox(viewport),frame)||![children(table) isEqual:items])return nil;
+ for(NSDictionary *m in rows)if(m[@"row"]&&(![ntText(m[@"row"],kAXValueAttribute) isEqual:m[@"text"]]||!CGRectEqualToRect(ntBox(m[@"row"]),[m[@"box"] rectValue])))return nil;
+ id scroll=nil;
+ for(id v in children(viewport))if([roleOf(v) isEqual:@"AXScrollBar"]&&[ntText(v,kAXOrientationAttribute) isEqual:@"AXVerticalOrientation"]){if(scroll)return nil;scroll=v;}
+ id fraction=scroll?ntAttr(scroll,kAXValueAttribute):nil;
+ BOOL hasCursor=[fraction isKindOfClass:NSNumber.class]&&[fraction doubleValue]>=0&&[fraction doubleValue]<=1;
+ CGRect doc=ntBox(table);
+ BOOL geometry=CGRectGetMaxY(doc)<=CGRectGetMaxY(frame)+2&&CGRectGetMaxY(doc)>=CGRectGetMaxY(frame)-90;
+ BOOL bottom=geometry&&hasCursor&&[fraction doubleValue]>=0.9999;
+ return @{@"editor":editor,@"nativeBottom":@(bottom),@"nativeCursor":hasCursor?fraction:NSNull.null,@"web":viewport,@"room":room,@"rows":rows,@"nativeTable":@YES,@"readOnly":@YES};
+}
+static NSDictionary *ntObserve(void){
+ NSArray *apps=[NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.alibaba.DingTalkMac"];if(apps.count!=1)return nil;
+ AXUIElementRef app=AXUIElementCreateApplication([apps.firstObject processIdentifier]);AXUIElementSetMessagingTimeout(app,.6);
+ NSArray *wins=attr(app,kAXWindowsAttribute);CFRelease(app);id candidate=nil;
+ for(id w in wins){if([ntAttr(w,kAXMinimizedAttribute) boolValue])continue;if(candidate)return nil;candidate=w;}
+ if(!candidate)return nil;
+ NSDictionary *res=ntPage(candidate);
+ if(!res){[NSThread sleepForTimeInterval:0.08];res=ntPage(candidate);}
+ return res;
+}

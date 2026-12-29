@@ -207,7 +207,13 @@ def _confirmed_overlap(db,room,person,grant,author,title,rows):
         WHERE r.room_id=? AND r.person_id=? AND r.context_version=? AND r.reply_kind='scoped_ack'
           AND r.is_simulated=0 AND r.needs_manual_check=0 AND r.anomaly=0 AND r.submitted_at_ts IS NOT NULL
           AND r.final_status IN ('CONFIRMED_LOCAL','DELIVERED') AND k.outcome IN ('CONFIRMED_LOCAL','DELIVERED')
-          AND t.id=json_extract(r.trigger_event_ids_json,'$[#-1]') AND r.platform_message_key=e.message_key
+          AND t.id=json_extract(r.trigger_event_ids_json,'$[#-1]')
+          AND (
+            (r.platform_message_key!='' AND r.platform_message_key=e.message_key)
+            OR (r.platform_message_key='' AND e.message_key=printf('local-ax:%d:%d',e.room,e.id)
+                AND e.source='snapshot' AND t.source='snapshot'
+                AND NOT EXISTS(SELECT 1 FROM real_send_receipts o WHERE o.id!=r.id AND o.is_simulated=0 AND o.self_event_id=e.id))
+          )
           AND e.position=t.position+1 AND a.row_index<b.row_index ORDER BY r.id DESC LIMIT 1''',
         (author,room,person,grant)).fetchone()
     return bool(pair and adapters.message_text_hash(pair[2])==pair[3] and _matches_history(db,room,title,rows,pair[:2]))
@@ -549,7 +555,8 @@ def verified_natural(db,room,person,ids,text,now):
     rule=dm.get(db,room)
     if not rule or rule['mode']!='natural' or not dm.valid(db,room,person,ids,rule,now):return False
     grant=rule['grant_id']
-    if not grant or not dm.is_natural(grant) or dm.prior_review(db,room,ids[-1]):return False
+    _prior_blk = dm.blocking_uncertain_review(db,room,ids[-1]) if inbox.draft_all_risks_enabled(db) else dm.prior_review(db,room,ids[-1])
+    if not grant or not dm.is_natural(grant) or _prior_blk:return False
     policy=executor.get_real_send_policy(db)
     dialogue=bool(dm.expanded(db,room,person,ids))
     row=db.execute('''SELECT g.granted,g.floor,g.epoch,j.created,j.event_ids,m.trigger_event_ids_json,m.risk_level,m.has_work_item,m.id
@@ -585,7 +592,20 @@ def verified_natural(db,room,person,ids,text,now):
         if live['status']!='LIVE_CONFIRMED' or not live['auto_send_eligible']:return False
         if not pinned and event['source']=='live':continue
         if event['source']!='snapshot' or len(events)<=len(ids):return False
-        prev=events[i-len(ids)-1]['event_id']
+        prev_idx = len(events) - len(ids) + i - 1
+        prev = events[prev_idx]['event_id']
+        # Native AXTextArea snapshots skip non-text media bubbles ([图片]/[表情]/[语音]) and unkeyed
+        # legacy orphan fragments (0 capture_links); walk back past those ONLY so real text-anchor
+        # continuity across two consecutive saved snapshots is verified cleanly!
+        import background_sync as _bg_nt
+        while prev_idx > 0:
+            pe = events[prev_idx]
+            p_has_links = bool(db.execute("SELECT 1 FROM capture_links WHERE event_id=? LIMIT 1", (int(pe['event_id']),)).fetchone())
+            if _bg_nt._is_native_nontext_row(pe.get('body'), message_key=pe.get('message_key'), has_links=p_has_links):
+                prev_idx -= 1
+                prev = events[prev_idx]['event_id']
+            else:
+                break
         pages=db.execute('''SELECT s.id,s.captured_at,s.status,
               EXISTS(SELECT 1 FROM capture_links WHERE snapshot_id=s.id AND event_id=?),
               EXISTS(SELECT 1 FROM capture_links WHERE snapshot_id=s.id AND event_id=?)
@@ -628,7 +648,8 @@ def group_candidate(db, room, now, *, submitting_task=''):
     grule = gr.get(db, room)
     if not grule or grule['mode'] not in ('at_auto', 'all_auto') or not grule.get('grant_id'):
         return None
-    if not inbox.complete(db, room) or dm.prior_review(db, room, -1):
+    _grp_prior_blk = dm.blocking_uncertain_review(db, room, -1) if inbox.draft_all_risks_enabled(db) else dm.prior_review(db, room, -1)
+    if not inbox.complete(db, room) or _grp_prior_blk:
         return None
     policy = executor.get_real_send_policy(db)
     if policy.get('real_send_emergency_stop'):
@@ -694,10 +715,15 @@ def group_candidate(db, room, now, *, submitting_task=''):
                       allow_draft=True, allow_cloud_analysis=True, validity_state='valid'))
     if gate['blocked'] or gate['require_manual_review'] or not gate['allow_auto_candidate']:
         return None
-    # Strict group rate limit: room_min_interval_sec + group_10m_max + no unconfirmed receipt!
+    # Strict group rate limit: explicit @self (`at_auto`) supports multi-turn Q&A with a safe
+    # anti-loop cooldown (10s) and bounded 10m cap, while `all_auto` keeps conservative room limits.
     rl = gpol.get('rate_limits') or {}
-    min_int = max(15, int(rl.get('room_min_interval_sec') or 60))
-    grp_10m = max(1, int(rl.get('group_10m_max') or 2))
+    if grule['mode'] == 'at_auto':
+        min_int = max(8, min(15, int(rl.get('room_min_interval_sec') or 15)))
+        grp_10m = max(10, int(rl.get('group_10m_max') or 10))
+    else:
+        min_int = max(15, int(rl.get('room_min_interval_sec') or 60))
+        grp_10m = max(1, int(rl.get('group_10m_max') or 2))
     if db.execute('''SELECT 1 FROM real_send_receipts WHERE room_id=? AND is_simulated=0
             AND NOT (task_id=? AND final_status='SUBMITTING')
             AND (final_status IN ('OUTCOME_UNKNOWN','MANUAL_ACTION_REQUIRED','SUBMITTING') OR submitted_at_ts>?) LIMIT 1''',
@@ -916,7 +942,8 @@ class _LiveAdapter(adapters.DingTalkRealSendAdapter):
             room = self.item['room_id']
             tail = self.item['trigger_event_ids'][-1]
             meta = {}
-            title, rows = sync.read(meta)
+            from native_reply import reread
+            title, rows = reread(self.db,room,meta)
             w = sync.window_state()
             allowed_modes = (*BG_MODES, 'foreground_visible') if self.allow_idle_foreground else BG_MODES
             if (not w.get('ok') or not w.get('window_bound') or w.get('number') != spec['expected_window_number']
@@ -961,10 +988,51 @@ class _LiveAdapter(adapters.DingTalkRealSendAdapter):
 
     def confirm_submission(self, target_spec, body, confirmation):
         result = super().confirm_submission(target_spec, body, confirmation)
+        # Only repeat read-only checks, never prepare, submit or replay a claim.
+        if result.get('code') == 'real_account_unverified':
+            result = self._recheck_before_submit(result, target_spec, body, confirmation)
         if result.get('ok') and (not self._matches(target_spec, post_write=True) or time.time() >= confirmation['expires_at_ts']
                 or candidate(self.db, target_spec['room_id'], time.time(), submitting_task=target_spec['task_id']) != self.item):
             return dict(ok=False, code='live_authorization_changed')
         return result
+
+    def _recheck_before_submit(self, failure, spec, body, confirmation):
+        import background_sync as bg
+        pid, win = self._ax_binding
+        room = self.item['room_id']
+        tail = self.item['trigger_event_ids'][-1]
+        if (not pid or not win or (pid, win) != (spec.get('expected_dingtalk_pid'), spec.get('expected_window_number'))
+                or room != spec.get('room_id') or spec.get('account_id','default') != 'default'):
+            return failure
+        for delay in (0.2, 0.45, 0.65, 0.8):
+            if bg.STOP.exists() or time.time()+delay+1 >= confirmation['expires_at_ts']:
+                return failure
+            time.sleep(delay)
+            # Read the listener again, not the worker's original snapshot.
+            from reply_execution import _load_freshest_health_dict
+            h = _load_freshest_health_dict() or {}
+            now = time.time()
+            if (h.get('reader_path') != 'native_table' or h.get('state') not in ('native_listening','native_history')
+                    or not h.get('storage_ok') or h.get('db_identity') != 'ok' or h.get('failures')
+                    or not 0 <= now-float(h.get('heartbeat') or 0) < 10
+                    or h.get('dingtalk_pid') != pid or h.get('window_number') != win
+                    or h.get('active_room_id') not in (None,room) or h.get('visible_tail_event_id') != tail
+                    or h.get('account_id') != 'default' or h.get('auto_sync_paused') or h.get('in_history_browse_mode')
+                    or (h.get('account_evidence_source') not in ('user_reconfirmed_binding','user_confirmed_binding','auto_reverified_after_restart')
+                        and not (h.get('account_evidence_source') == 'native_read_only' and h.get('transient_probe_status')))
+                    or bg.STOP.exists() or bg.scrolling()):
+                return failure
+            if not (h.get('session_verified') and h.get('account_verified') and h.get('live_account_verified')
+                    and h.get('window_bound') and h.get('bottom_evidence_trusted') and h.get('active_room_id') == room
+                    and h.get('chat_window_count') == 1 and h.get('window_count') == 1
+                    and 0 <= now-float(h.get('_live_account_read_at') or 0) < 6):
+                continue
+            if not self._matches(spec, post_write=True):
+                return failure
+            if self.allow_idle_foreground:
+                self.health_dict = dict(h)
+            return super().confirm_submission(spec, body, confirmation)
+        return failure
 
 
 _sender = None
@@ -1095,6 +1163,8 @@ def tick(db, h, *, dispatch=False, expected=None, allow_idle_foreground=False):
             import message_ledger as ml
             if outcome in ('CONFIRMED_LOCAL', 'DELIVERED'):
                 ml.sync_from_inbox_job(db, tail, 'auto_replied', reason=outcome, receipt_id=receipt_id)
+            elif outcome in ('CANCELLED', 'BLOCKED') and receipt_id:
+                ml.record_stopped_send(db, tail, receipt_id)
             elif outcome in ('OUTCOME_UNKNOWN', 'MANUAL_ACTION_REQUIRED'):
                 ml.sync_from_inbox_job(db, tail, 'send_uncertain', reason=outcome, receipt_id=receipt_id)
                 db.execute(
@@ -1119,13 +1189,23 @@ def pending_auto_send_rooms(db, now_ts=None):
     has_claims = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='ack_claims'").fetchone())
     out = []
     seen_rooms = set()
-    rows = db.execute(
-        """SELECT j.room, j.tail, c.title FROM inbox_draft_jobs j
-           JOIN conversations c ON c.id=j.room
-           WHERE j.status='draft_ready' AND j.source='current' AND j.created>=?
-           ORDER BY j.tail DESC LIMIT 12""",
-        (ts - 180.0,),
-    ).fetchall()
+    if has_claims:
+        rows = db.execute(
+            """SELECT j.room, j.tail, c.title FROM inbox_draft_jobs j
+               JOIN conversations c ON c.id=j.room
+               WHERE j.status='draft_ready' AND j.source='current' AND j.created>=?
+                 AND NOT EXISTS (SELECT 1 FROM ack_claims a WHERE a.tail=j.tail)
+               ORDER BY j.tail DESC""",
+            (ts - 180.0,),
+        ).fetchall()
+    else:
+        rows = db.execute(
+            """SELECT j.room, j.tail, c.title FROM inbox_draft_jobs j
+               JOIN conversations c ON c.id=j.room
+               WHERE j.status='draft_ready' AND j.source='current' AND j.created>=?
+               ORDER BY j.tail DESC""",
+            (ts - 180.0,),
+        ).fetchall()
     for rid, tail, title in rows:
         rid = int(rid)
         if rid in seen_rooms:

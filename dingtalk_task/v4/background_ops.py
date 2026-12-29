@@ -1401,7 +1401,13 @@ def run_multi_contact_batch_view(
     if not origin_room_title:
         return {'ok':False,'processed_count':0,'reason':'missing_origin','origin_restored':False}
     try:
-        for _ in range(int(max_rooms_per_batch)):
+        # Build 4057 #03: Invalid / disabled / stale preflight tasks MUST NOT consume
+        # `max_rooms_per_batch` execution slots and starve valid tasks queued behind them!
+        valid_attempted = 0
+        max_scans = max(50, int(max_rooms_per_batch) * 20)
+        for _scan in range(max_scans):
+            if valid_attempted >= int(max_rooms_per_batch):
+                break
             if has_real_send_in_flight(db):
                 reason = 'real_send_started_mid_batch'
                 break
@@ -1435,6 +1441,7 @@ def run_multi_contact_batch_view(
                         break
                     finish_serial_task(db,tid,state='CANCELLED',reason=entry['reason'])
                     continue
+                valid_attempted += 1
                 if hasattr(read_and_ingest_fn,'env'):
                     es = read_and_ingest_fn.env
                 method = 'already_open'

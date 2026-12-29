@@ -11,6 +11,14 @@ from unittest.mock import patch
 import ai_assistant
 import auto_sync
 import background_ops as ops
+
+
+# 逻辑增量 4062/4063: deterministic AX bottom probe stub scoped strictly to test lifecycle (NEVER mutates on import!).
+def _test_independent_bottom_probe(expected_room_title=None):
+    return {'ok': True, 'independent_bottom_evidence': True, 'reason': 'test_ax_content_bottom_geometry',
+            'jump_hint': False, 'has_content_geometry': True, 'at_bottom_geometry': True,
+            'room': expected_room_title or ''}
+
 import background_sync as sync
 import config
 import discover_sessions as discovery
@@ -20,6 +28,21 @@ from unified import Store
 from verify_phase5_r3 import _make_db
 from verify_phase5_r4 import _decode_title
 
+_PROBE_PATCHER = None
+
+
+def setUpModule():
+    global _PROBE_PATCHER
+    _PROBE_PATCHER = patch.object(sync, 'independent_bottom_probe', _test_independent_bottom_probe)
+    _PROBE_PATCHER.start()
+
+
+def tearDownModule():
+    global _PROBE_PATCHER
+    if _PROBE_PATCHER is not None:
+        _PROBE_PATCHER.stop()
+        _PROBE_PATCHER = None
+
 
 class Inbox(unittest.TestCase):
     origin='测试私聊甲'
@@ -27,6 +50,9 @@ class Inbox(unittest.TestCase):
     text='明天能帮忙发一下进度吗？'
 
     def setUp(self):
+        p_probe = patch.object(sync, 'independent_bottom_probe', _test_independent_bottom_probe)
+        p_probe.start()
+        self.addCleanup(p_probe.stop)
         temp=tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         env=patch.dict(os.environ, XINJIAN_NO_KEYCHAIN='1', XINJIAN_API_KEY='',

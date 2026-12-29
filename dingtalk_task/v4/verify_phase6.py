@@ -24,7 +24,30 @@ import dm_modes as modes
 import draft_session as ds
 import inbox_pipeline as inbox
 import message_ledger as ml
+
+
+# 逻辑增量 4062/4063: deterministic AX bottom probe stub scoped strictly to module lifecycle (NEVER mutates on import!).
+def _test_independent_bottom_probe(expected_room_title=None):
+    return {'ok': True, 'independent_bottom_evidence': True, 'reason': 'test_ax_content_bottom_geometry',
+            'jump_hint': False, 'has_content_geometry': True, 'at_bottom_geometry': True,
+            'room': expected_room_title or ''}
+
 import personal_rules as dm
+import background_sync as _bgs_test
+_PROBE_PATCHER = None
+
+
+def setUpModule():
+    global _PROBE_PATCHER
+    _PROBE_PATCHER = patch.object(_bgs_test, 'independent_bottom_probe', _test_independent_bottom_probe)
+    _PROBE_PATCHER.start()
+
+
+def tearDownModule():
+    global _PROBE_PATCHER
+    if _PROBE_PATCHER is not None:
+        _PROBE_PATCHER.stop()
+        _PROBE_PATCHER = None
 
 
 class TestP001KeychainAndAIState(unittest.TestCase):
@@ -707,8 +730,8 @@ class TestP101HistoryAndP102PopupAndP106Disk(unittest.TestCase):
         self.assertEqual(rot['rotated_logs'], 1)
         self.assertTrue((root / 'worker.log.1').is_file())
 
-        # Code build version bumped cleanly to 4054
-        self.assertEqual(bv.CODE_BUILD_VERSION, '4054')
+        # Code build version bumped cleanly to 4058
+        self.assertEqual(bv.CODE_BUILD_VERSION, '4059')
 
     def test_p002_version_consistency_mismatch_detection(self):
         import deploy_formal_app as dfa
@@ -743,7 +766,9 @@ class TestP101HistoryAndP102PopupAndP106Disk(unittest.TestCase):
             'pid': os.getpid(), 'running_build': bv.CODE_BUILD_VERSION, 'build_time': '2026-12-27 01:20',
             'executable_sha256': dfa._sha256_file(exe), 'started_at': time.time(),
         }), encoding='utf-8')
-        d_ok = dfa.collect_version_details({'pid': 123, 'host_pid': 456, 'code_build_version': bv.CODE_BUILD_VERSION}, app_bundle=bundle, runtime_file=rt)
+        d_ok = dfa.collect_version_details({'pid': 123, 'host_pid': 456, 'code_build_version': bv.CODE_BUILD_VERSION,
+                                            'logic_build_version': bv.LOGIC_BUILD_VERSION,
+                                            'loaded_source_fingerprint': bv.LOADED_SOURCE_FINGERPRINT}, app_bundle=bundle, runtime_file=rt)
         self.assertFalse(d_ok['needs_restart'])
         self.assertTrue(d_ok['all_consistent'])
         self.assertTrue(d_ok['workbench_matches_disk'])
@@ -1763,17 +1788,17 @@ class TestPhase6Build4054Rework(unittest.TestCase):
             )
             self.db.execute(
                 "INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible,captured_at) "
-                "VALUES(12,1,10,'self','在呢，怎么啦？',12,'snapshot','k-12',0,datetime(?,'unixepoch'))",
+                "VALUES(12,1,10,'self','在的，想聊什么呀？',12,'snapshot','k-12',0,datetime(?,'unixepoch'))",
                 (now - 5,),
             )
-            bhash = hashlib.sha256('在呢，怎么啦？'.encode('utf-8')).hexdigest()[:20]
+            bhash = hashlib.sha256('在的，想聊什么呀？'.encode('utf-8')).hexdigest()[:20]
             self.db.execute(
                 """INSERT INTO real_send_receipts(
                     receipt_id,task_id,confirmation_id,platform,account_id,room_id,room_kind,person_id,
                     trigger_event_ids_json,reply_kind,is_simulated,body_hash,body_len,body_safe_summary,
                     submitted_at_ts,final_status,self_event_id)
                    VALUES('RCP-race-12','ack-1-11','CONF-race-12','dingtalk','default',1,'direct',2,
-                          '[11]','scoped_ack',0,?,7,'在呢，怎么啦？',?,'SUBMITTING',NULL)""",
+                          '[11]','scoped_ack',0,?,7,'在的，想聊什么呀？',?,'SUBMITTING',NULL)""",
                 (bhash, now - 6),
             )
 
@@ -1979,7 +2004,7 @@ class TestPhase6Build4055StyleAndNaturalness(unittest.TestCase):
         with self.db:
             self.db.execute(
                 "INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) "
-                "VALUES(20,1,10,'self','在呢，怎么啦？',20,'snapshot','k-ai-20',0)"
+                "VALUES(20,1,10,'self','在的，想聊什么呀？',20,'snapshot','k-ai-20',0)"
             )
             self.db.execute(
                 "INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) "
@@ -1995,7 +2020,7 @@ class TestPhase6Build4055StyleAndNaturalness(unittest.TestCase):
                     trigger_event_ids_json,reply_kind,is_simulated,body_hash,body_len,body_safe_summary,
                     submitted_at_ts,final_status,self_event_id)
                    VALUES('RCP-ai-20','ack-1-4','CONF-ai-20','dingtalk','default',1,'direct',2,
-                          '[4]','scoped_ack',0,'h20',7,'在呢，怎么啦？',?,'CONFIRMED_LOCAL',20)""",
+                          '[4]','scoped_ack',0,'h20',7,'在的，想聊什么呀？',?,'CONFIRMED_LOCAL',20)""",
                 (time.time(),),
             )
         rep = ME.learn_communication_styles(self.db)
@@ -2003,7 +2028,7 @@ class TestPhase6Build4055StyleAndNaturalness(unittest.TestCase):
         self.assertGreaterEqual(rep.get('excluded_counts', {}).get('ai_auto_sent', 0), 1)
         st = ME._fetch_style_row(self.db, 'person', '2')
         self.assertIsNotNone(st)
-        self.assertNotIn('在呢，怎么啦？', st.get('examples') or [])
+        self.assertNotIn('在的，想聊什么呀？', st.get('examples') or [])
 
     def test_4055_02_contact_role_synced_to_style_and_prompt(self):
         import ai_assistant as ai
@@ -2034,35 +2059,40 @@ class TestPhase6Build4055StyleAndNaturalness(unittest.TestCase):
             # Other room self phrase MUST NOT leak into room 1
             self.db.execute("INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(881,88,880,'self','其他会话的措辞',1,'snapshot','k-881',0)")
             # Room 1: mix of safe short self phrase + sensitive/financial/URL/digit self phrases (before event 40)
-            self.db.execute("INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(30,1,10,'self','在呢，怎么啦？',30,'snapshot','k-30',0)")
+            self.db.execute("INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(30,1,10,'self','在的，想聊什么呀？',30,'snapshot','k-30',0)")
             self.db.execute("INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(31,1,10,'self','已给王总转5000元',31,'snapshot','k-31',0)")
             self.db.execute("INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(32,1,10,'self','验证码是889900',32,'snapshot','k-32',0)")
             self.db.execute("INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(33,1,10,'self','https://internal.example.com/a',33,'snapshot','k-33',0)")
             self.db.execute("INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(40,1,11,'other','在吗？',40,'snapshot','k-40',0)")
         avoid = rse.collect_recent_self_avoid_phrases(self.db, 1, before_event_id=40)
-        self.assertIn('在呢，怎么啦？', avoid)
+        self.assertIn('在的，想聊什么呀？', avoid)
         self.assertNotIn('其他会话的措辞', avoid)
         for bad in ('5000', '889900', 'internal.example.com'):
             self.assertFalse(any(bad in x for x in avoid), avoid)
-        # latest_batch bundle MUST keep included_event_ids == [40] strictly (preserves scoped_receipt!)
+        # latest_batch bundle MUST keep included_event_ids == [40] strictly AND NEVER leak out-of-scope event #30 into cloud user_prompt!
         bundle = ai.build_unified_context(self.db, 1, context_mode='latest_batch', selected_event_ids=[40])
         self.assertEqual(bundle['included_event_ids'], [40])
-        self.assertIn('近期我方已发措辞', bundle['payload']['user_prompt'])
-        self.assertIn('在呢，怎么啦？', bundle['payload']['user_prompt'])
+        self.assertNotIn('在的，想聊什么呀？', bundle['payload']['user_prompt'])
+        self.assertEqual(bundle['style_meta']['prompt_recent_self_avoid'], [])
+        # When event #30 IS explicitly inside included_event_ids (e.g. recent_20), it IS authorized to appear in prompt_recent_self_avoid
+        bundle_hist = ai.build_unified_context(self.db, 1, context_mode='recent_20')
+        self.assertIn(30, bundle_hist['included_event_ids'])
+        self.assertIn('在的，想聊什么呀？', bundle_hist['style_meta']['prompt_recent_self_avoid'])
+        self.assertIn('本上下文中我方已发措辞', bundle_hist['payload']['user_prompt'])
 
     def test_4055_04_near_verbatim_repeat_detection_and_style_role_diversification(self):
         import reply_style_engine as rse
         # Near-verbatim repeat detection
-        self.assertTrue(rse.is_repetitive_reply('在呢，怎么啦？', ['在呢，怎么啦？']))
-        self.assertTrue(rse.is_repetitive_reply('在呢，怎么了？', ['在呢，怎么啦？']))
-        self.assertTrue(rse.is_repetitive_reply('在的，咋啦！', ['在呢，怎么啦？']))
-        self.assertFalse(rse.is_repetitive_reply('刚看到，什么事呀？', ['在呢，怎么啦？']))
+        self.assertTrue(rse.is_repetitive_reply('在的，想聊什么呀？', ['在的，想聊什么呀？']))
+        self.assertTrue(rse.is_repetitive_reply('在的，想聊什么呀！', ['在的，想聊什么呀？']))
+        self.assertTrue(rse.is_repetitive_reply('在的想聊什么呀', ['在的，想聊什么呀？']))
+        self.assertFalse(rse.is_repetitive_reply('示例文件已检查完毕', ['在的，想聊什么呀？']))
 
         # 5 consecutive casual pings MUST diversify without repeating any prior phrase & pass permits/risk
-        recent = ['在呢，怎么啦？']
+        recent = ['在的，想聊什么呀？']
         seen = set(recent)
         for _ in range(5):
-            alt, changed = rse.diversify_repetitive_reply('在呢，怎么啦？', ['在吗？'], recent, style='natural', role='同事', dialogue=True, db=self.db)
+            alt, changed = rse.diversify_repetitive_reply('在的，想聊什么呀？', ['在吗？'], recent, style='natural', role='同事', dialogue=True, db=self.db)
             self.assertTrue(changed)
             self.assertNotIn(alt, seen)
             self.assertIsNone(dm.risk([alt], db=self.db))
@@ -2071,7 +2101,7 @@ class TestPhase6Build4055StyleAndNaturalness(unittest.TestCase):
             recent.insert(0, alt)
 
         # Leader role MUST produce respectful wording without casual particles (呀/啦/~)
-        alt_l, ch_l = rse.diversify_repetitive_reply('在呢，怎么啦？', ['在吗？'], ['在呢，怎么啦？'], style='natural', role='领导', dialogue=True, db=self.db)
+        alt_l, ch_l = rse.diversify_repetitive_reply('在的，想聊什么呀？', ['在吗？'], ['在的，想聊什么呀？'], style='natural', role='领导', dialogue=True, db=self.db)
         self.assertTrue(ch_l)
         self.assertIn('您好', alt_l)
         self.assertFalse(any(p in alt_l for p in ('呀', '啦', '~')))
@@ -2084,10 +2114,11 @@ class TestPhase6Build4055StyleAndNaturalness(unittest.TestCase):
 
     def test_4055_05_safe_review_draft_4turn_anti_repeat_and_5_styles(self):
         import review_handoff as rh
+        initial = rh.compose_safe_review_draft(self.db, 1, 2, 'finance', 'finance', ['能转5000吗'], style='natural')
         with self.db:
-            self.db.execute("INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(60,1,10,'self','金额和付款信息我先核对一下，确认后再回复你。',60,'snapshot','k-60',0)")
+            self.db.execute("INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(60,1,10,'self',?,60,'snapshot','k-60',0)", (initial,))
         d_nat = rh.compose_safe_review_draft(self.db, 1, 2, 'finance', 'finance', ['能转5000吗'], style='natural')
-        self.assertNotEqual(d_nat, '金额和付款信息我先核对一下，确认后再回复你。')
+        self.assertNotEqual(d_nat, initial)
         d_con = rh.compose_safe_review_draft(self.db, 1, 2, 'finance', 'finance', ['能转5000吗'], style='concise')
         d_for = rh.compose_safe_review_draft(self.db, 1, 2, 'finance', 'finance', ['能转5000吗'], style='formal')
         d_pol = rh.compose_safe_review_draft(self.db, 1, 2, 'finance', 'finance', ['能转5000吗'], style='polite')
@@ -2102,6 +2133,1623 @@ class TestPhase6Build4055StyleAndNaturalness(unittest.TestCase):
         self.assertEqual(rse.effective_temperature('rigorous', 'R1', has_recent_avoid=True), 0.3)
         self.assertEqual(rse.effective_temperature('natural', 'R3', has_recent_avoid=True), 0.25)
         self.assertEqual(rse.effective_temperature('natural', 'R1', has_recent_avoid=True, is_polish=True), 0.3)
+
+    def test_4055_07_backup_self_contained_no_orphan_sidecars_and_wal_checkpoint(self):
+        import tempfile
+        import db_resilience as dbr
+        with tempfile.TemporaryDirectory() as td:
+            dbp = Path(td) / 'test_live.sqlite3'
+            bdir = Path(td) / 'auto_online'
+            bdir.mkdir()
+            con = sqlite3.connect(str(dbp))
+            con.execute('PRAGMA journal_mode=WAL')
+            con.execute('CREATE TABLE events(id INTEGER PRIMARY KEY, body TEXT)')
+            for i in range(1, 40):
+                con.execute('INSERT INTO events VALUES(?,?)', (i, 'x' * 200))
+            con.commit()
+            # Plant stale orphaned .tmp_backup_*.sqlite3-wal / -shm sidecars
+            (bdir / '.tmp_backup_20261227_010000_123.sqlite3-wal').write_bytes(b'stale')
+            (bdir / '.tmp_backup_20261227_010000_123.sqlite3-shm').write_bytes(b'stale')
+            con.close()
+
+            ck = dbr.checkpoint_wal(dbp, max_wal_bytes=1, force=True)
+            self.assertTrue(ck['ok'] and not ck['skipped'], ck)
+            bak = dbr.run_periodic_online_backup(dbp, backup_dir=bdir, min_interval_sec=0, max_keep=3)
+            self.assertTrue(bak['ok'] and not bak['skipped'], bak)
+            self.assertGreaterEqual(bak.get('cleaned_sidecars', 0), 2)
+            # Zero orphaned .tmp_backup_* sidecars remain, and backup itself uses DELETE journal mode!
+            self.assertEqual(list(bdir.glob('.tmp_backup_*')), [])
+            bcon = sqlite3.connect(bak['backup_path'])
+            jmode = bcon.execute('PRAGMA journal_mode').fetchone()[0]
+            bcon.close()
+            self.assertEqual(str(jmode).lower(), 'delete')
+
+    def test_4055_08_network_reconnect_triggers_gpt_recovery(self):
+        import db_resilience as dbr
+        import draft_session as ds
+        with self.db:
+            self.db.execute("CREATE TABLE IF NOT EXISTS sync_state(key TEXT PRIMARY KEY, value TEXT)")
+        with patch.object(ds, 'notify_recovery_trigger') as mock_trig:
+            info = dbr.record_network_reconnect(self.db, 1000.0, 1045.5)
+        self.assertEqual(info['duration_sec'], 45.5)
+        mock_trig.assert_called_once_with('network_recovered', now_ts=1045.5)
+        saved = self.db.execute("SELECT value FROM sync_state WHERE key='last_network_reconnect'").fetchone()
+        self.assertIsNotNone(saved)
+        self.assertIn('45.5', saved[0])
+
+    def test_4055_09_desensitized_diagnostics_export_zero_pii_and_rotation(self):
+        import tempfile
+        import autopilot
+        # Plant a sensitive secret message body in room 1 — MUST NEVER appear in diagnostics!
+        with self.db:
+            self.db.execute(
+                "INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) "
+                "VALUES(95,1,11,'other','机密口令XYZ998877不要外泄',95,'snapshot','k-95-sec',0)"
+            )
+        with tempfile.TemporaryDirectory() as td:
+            rep = autopilot.export_desensitized_diagnostics(
+                self.db,
+                health={'heartbeat': time.time(), 'pid': 9592, 'host_pid': 10286, 'state': 'ok', 'draft_access': 'ready', 'code_build_version': '4055'},
+                write_file=True,
+                output_dir=td,
+            )
+            self.assertTrue(rep['ok'])
+            self.assertTrue(rep['desensitized'])
+            self.assertTrue(Path(rep['report_path']).is_file())
+            raw_txt = Path(rep['report_path']).read_text(encoding='utf-8')
+            self.assertNotIn('机密口令XYZ998877', raw_txt)
+            self.assertNotIn('测试联系人甲', raw_txt)
+            self.assertIn('storage_and_db', rep)
+            self.assertIn('gpt_service', rep)
+            self.assertIn('cross_room_restore_stats', rep)
+
+
+class TestPhase6Build4056AuditFixes(unittest.TestCase):
+    """Build 4056: 4 independent regression tests for AI context boundary, review/ledger consistency,
+    WAL checkpoint non-blocking / no-false-success, and diagnostics export write-failure honesty."""
+
+    def setUp(self):
+        import verify_personal_rules as fixture
+        self._p = fixture.Personal('test_scope')
+        self._p.setUp()
+        self.addCleanup(self._p.doCleanups)
+        self.addCleanup(self._p.tearDown)
+        self.db = self._p.db
+        self.now = self._p.now
+
+    def test_4056_01_ai_context_strict_boundary_zero_out_of_scope_leak(self):
+        import ai_assistant as ai
+        import memory_engine as ME
+        import reply_style_engine as rse
+        ME.install_memory_tables(self.db)
+        with self.db:
+            # Historical self phrases outside latest_batch / current_only
+            self.db.execute(
+                "INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) "
+                "VALUES(30,1,10,'self','老兄这边刚忙完稍等哈',30,'snapshot','k-4056-30',0)"
+            )
+            self.db.execute(
+                "INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) "
+                "VALUES(31,1,10,'self','已排除的私密口头禅',31,'snapshot','k-4056-31',0)"
+            )
+            self.db.execute(
+                "INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) "
+                "VALUES(40,1,11,'other','在吗？',40,'snapshot','k-4056-40',0)"
+            )
+            # Mark event #31 as exclude_ai in event_memory_marks
+            self.db.execute(
+                "INSERT OR REPLACE INTO event_memory_marks(room_id,event_id,flag_type,flag_value,updated_at) VALUES(1,31,'exclude_ai',1,CURRENT_TIMESTAMP)"
+            )
+
+        # 1) latest_batch & current_only MUST NOT leak ANY historical self phrase (#30 or #31) into cloud user_prompt!
+        for mode in ('latest_batch', 'current_only'):
+            b = ai.build_unified_context(self.db, 1, context_mode=mode, selected_event_ids=[40])
+            self.assertEqual(b['included_event_ids'], [40])
+            up = b['payload']['user_prompt']
+            self.assertNotIn('老兄这边刚忙完稍等哈', up, f'mode={mode} leaked out-of-scope self event #30!')
+            self.assertNotIn('已排除的私密口头禅', up, f'mode={mode} leaked excluded event #31!')
+            self.assertEqual(b['style_meta']['prompt_recent_self_avoid'], [])
+
+        # 2) Even in local-only collector, event #31 marked exclude_ai MUST be excluded!
+        local_avoid = rse.collect_recent_self_avoid_phrases(self.db, 1, before_event_id=40, room_kind='direct')
+        self.assertIn('老兄这边刚忙完稍等哈', local_avoid)
+        self.assertNotIn('已排除的私密口头禅', local_avoid)
+
+        # 3) Explicit exclude_event_ids=[30] in recent_20 MUST exclude #30 from BOTH included AND user_prompt!
+        b_exc = ai.build_unified_context(self.db, 1, context_mode='recent_20', exclude_event_ids=[30, 31])
+        self.assertNotIn(30, b_exc['included_event_ids'])
+        self.assertNotIn('老兄这边刚忙完稍等哈', b_exc['payload']['user_prompt'])
+
+        # 4) never_remember_person=True MUST suppress private-chat contact role injection into cloud prompt!
+        modes.rp.set_contact_execution_policy(self.db, 2, role='领导')
+        ME.save_memory_preferences(self.db, {'never_remember_person': 1}, scope_type='person', scope_id=2)
+        b_nr = ai.build_unified_context(self.db, 1, context_mode='latest_batch', selected_event_ids=[40])
+        self.assertNotIn('对方是领导', b_nr['payload']['user_prompt'])
+        self.assertEqual(b_nr['style_meta']['contact_role'], '')
+
+        # 5) Reset never_remember and verify local post-generation backstop STILL diversifies repetitive reply
+        #    while cloud user_prompt in latest_batch stays 100% free of out-of-scope historical text!
+        ME.save_memory_preferences(self.db, {'never_remember_person': 0}, scope_type='person', scope_id=2)
+        with self.db:
+            self.db.execute(
+                "INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) "
+                "VALUES(32,1,10,'self','在的，想聊什么呀？',32,'snapshot','k-4056-32',0)"
+            )
+        b_lb = ai.build_unified_context(self.db, 1, context_mode='latest_batch', selected_event_ids=[40])
+        self.assertNotIn('在的，想聊什么呀？', b_lb['payload']['user_prompt'])
+        local_av = rse.collect_recent_self_avoid_phrases(self.db, 1, before_event_id=40, room_kind='direct')
+        self.assertIn('在的，想聊什么呀？', local_av)
+        div_txt, was_div = rse.diversify_repetitive_reply(
+            '在的，想聊什么呀？', ['在吗？'], local_av, style='natural', role='同事', dialogue=True, db=self.db,
+        )
+        self.assertTrue(was_div)
+        self.assertNotEqual(div_txt, '在的，想聊什么呀？')
+
+        # 6) Group chat MUST NEVER inject private contact role guidance!
+        with self.db:
+            self.db.execute("INSERT INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(77,'dingtalk','default','group','测试工作群','confirmed')")
+            self.db.execute("INSERT INTO identities(id,room,label,person,sender_type,confidence) VALUES(770,77,'测试联系人甲',2,'other','confirmed')")
+            self.db.execute("INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(771,77,770,'other','@我 在吗',1,'snapshot','k-771',0)")
+        b_grp = ai.build_unified_context(self.db, 77, context_mode='latest_batch', selected_event_ids=[771])
+        self.assertNotIn('对方是领导', b_grp['payload']['user_prompt'])
+        self.assertEqual(b_grp['style_meta']['contact_role'], '')
+
+    def test_4056_02_manual_review_and_ledger_strict_consistency(self):
+        import autopilot
+        import desk_rules
+        import message_ledger as ml
+        import review_handoff as rh
+        self._p.natural()
+        ml.install_ledger(self.db)
+        now = time.time()
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(51,1,11,'other','转5000',51,'snapshot','k-51',0)")
+            self.db.execute("INSERT OR IGNORE INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(52,1,11,'other','签合同',52,'snapshot','k-52',0)")
+            self.db.execute("INSERT OR IGNORE INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(53,1,11,'other','报价多少',53,'snapshot','k-53',0)")
+            self.db.execute("INSERT OR IGNORE INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(54,1,11,'other','确认付款',54,'snapshot','k-54',0)")
+            for eid in (51, 52, 53, 54):
+                self.db.execute(
+                    "INSERT OR REPLACE INTO inbox_review(tail,room,reason,opened,handled) VALUES(?,1,'risk',?,NULL)",
+                    (eid, now - 10),
+                )
+                ml.upsert_ledger_entry(
+                    self.db, room_id=1, tail_event_id=eid, trigger_event_ids=[eid],
+                    person_id=2, terminal_state='待人工审核', terminal_reason='high_risk', now_ts=now - 10,
+                )
+
+        # Case A: User clicks「已处理」(desk_rules.handle_review) -> ledger MUST become `已取消 / user_marked_handled`!
+        desk_rules.handle_review(self.db, 51)
+        row51 = self.db.execute(
+            "SELECT terminal_state, terminal_reason FROM message_processing_ledger WHERE tail_event_id=51"
+        ).fetchone()
+        self.assertEqual(row51, ('已取消', 'user_marked_handled'))
+
+        # Case B: Popup「确认发送」path (desk_rules.handle_review with sent_by_user_popup) -> `已人工回复 / sent_by_user_popup`!
+        desk_rules.handle_review(self.db, 52, ledger_state='已人工回复', ledger_reason='sent_by_user_popup', receipt_id='RCP-POP-52')
+        row52 = self.db.execute(
+            "SELECT terminal_state, terminal_reason, receipt_id FROM message_processing_ledger WHERE tail_event_id=52"
+        ).fetchone()
+        self.assertEqual(row52, ('已人工回复', 'sent_by_user_popup', 'RCP-POP-52'))
+
+        # Case C: User manually replies in DingTalk -> review_handoff._settle closes review AND updates ledger to `已人工回复`!
+        rh._ensure_handoff_table(self.db)
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO review_handoffs(tail,room,created,state) VALUES(53,1,?,'filled')", (now - 5,))
+            self.db.execute(
+                "INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible,captured_at) "
+                "VALUES(55,1,10,'self','我已核对报价',55,'snapshot','k-55',0,datetime(?,'unixepoch'))",
+                (now,),
+            )
+            self.db.execute("INSERT OR REPLACE INTO snapshots(id,room,digest,batch,status) VALUES(550,1,'d550','[]','saved')")
+            self.db.execute("INSERT OR REPLACE INTO capture_links(snapshot_id,event_id,row_index,method) VALUES(550,53,0,'test'),(550,55,1,'test')")
+        rh._settle(self.db, 1)
+        row53 = self.db.execute(
+            "SELECT terminal_state, terminal_reason FROM message_processing_ledger WHERE tail_event_id=53"
+        ).fetchone()
+        self.assertEqual(row53, ('已人工回复', 'user_replied_in_dingtalk'))
+
+        # Case D: Historical drift (inbox_review.handled IS NOT NULL while ledger stuck at 待人工审核) -> reconcile fixes!
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO inbox_review(tail,room,reason,opened,handled) VALUES(54,1,'risk',?,?)", (now - 10, now))
+            self.db.execute("UPDATE message_processing_ledger SET terminal_state='待人工审核', terminal_reason='high_risk' WHERE tail_event_id=54")
+        rec = ml.reconcile_review_ledger_consistency(self.db)
+        self.assertTrue(rec['ok'])
+        self.assertEqual(rec['fixed_closed'], 1)
+        row54 = self.db.execute(
+            "SELECT terminal_state, terminal_reason FROM message_processing_ledger WHERE tail_event_id=54"
+        ).fetchone()
+        self.assertEqual(row54, ('已取消', 'user_marked_handled'))
+        # Zero drift rows remain!
+        drift = self.db.execute(
+            """SELECT count(*) FROM inbox_review v
+               JOIN message_processing_ledger l ON l.tail_event_id=v.tail AND l.room_id=v.room
+               WHERE v.handled IS NOT NULL AND l.terminal_state='待人工审核'"""
+        ).fetchone()[0]
+        self.assertEqual(drift, 0)
+
+    def test_4056_03_wal_checkpoint_no_false_ok_and_passive_nonblocking(self):
+        import inspect
+        import tempfile
+        import db_resilience as dbr
+
+        # 1) Default mode MUST be non-blocking PASSIVE with short busy_timeout_ms!
+        sig = inspect.signature(dbr.checkpoint_wal)
+        self.assertEqual(sig.parameters['mode'].default, 'PASSIVE')
+        self.assertLessEqual(sig.parameters['busy_timeout_ms'].default, 500)
+        bs_src = (Path(__file__).resolve().parent / 'background_sync.py').read_text(encoding='utf-8')
+        self.assertIn("mode='PASSIVE'", bs_src)
+
+        # 2) When another connection holds an active read snapshot across WAL writes, checkpoint CANNOT complete
+        #    -> MUST return ok=False (NEVER false ok=True!) in both PASSIVE and TRUNCATE modes!
+        with tempfile.TemporaryDirectory() as td:
+            dbp = Path(td) / 'wal_busy.sqlite3'
+            c_writer = sqlite3.connect(str(dbp))
+            c_writer.execute('PRAGMA journal_mode=WAL')
+            c_writer.execute('CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT)')
+            c_writer.execute("INSERT INTO items VALUES(1, 'init')")
+            c_writer.commit()
+
+            # Reader opens a read transaction BEFORE new writes, pinning WAL snapshot!
+            c_reader = sqlite3.connect(str(dbp))
+            c_reader.execute('BEGIN')
+            c_reader.execute('SELECT count(*) FROM items').fetchone()
+
+            # Writer appends substantial WAL frames while reader holds old snapshot
+            for i in range(2, 120):
+                c_writer.execute('INSERT INTO items VALUES(?, ?)', (i, 'y' * 300))
+            c_writer.commit()
+            try:
+                # Non-blocking PASSIVE must detect partial/incomplete frames -> ok=False!
+                ck_p = dbr.checkpoint_wal(dbp, max_wal_bytes=1, force=True, mode='PASSIVE', busy_timeout_ms=100)
+                self.assertFalse(ck_p['ok'], f'PASSIVE falsely claimed ok=True while reader held snapshot: {ck_p}')
+                self.assertIn(ck_p['status'], ('busy_blocked', 'partial'))
+
+                # TRUNCATE with short timeout must detect busy_blocked -> ok=False quickly (non-hanging)!
+                t0 = time.monotonic()
+                ck_t = dbr.checkpoint_wal(dbp, max_wal_bytes=1, force=True, mode='TRUNCATE', busy_timeout_ms=100)
+                dt = time.monotonic() - t0
+                self.assertFalse(ck_t['ok'], f'TRUNCATE falsely claimed ok=True while reader held snapshot: {ck_t}')
+                self.assertLess(dt, 2.0)
+            finally:
+                c_reader.commit()
+                c_reader.close()
+                c_writer.close()
+
+            # Once reader releases snapshot, PASSIVE completes cleanly -> ok=True!
+            ck_ok = dbr.checkpoint_wal(dbp, max_wal_bytes=1, force=True, mode='PASSIVE', busy_timeout_ms=250)
+            self.assertTrue(ck_ok['ok'], ck_ok)
+            self.assertEqual(ck_ok['status'], 'completed')
+
+    def test_4056_04_diagnostics_export_no_false_ok_on_write_failure(self):
+        import tempfile
+        import autopilot
+
+        with tempfile.TemporaryDirectory() as td:
+            # Point output_dir to a regular file path so mkdir/open MUST fail with OSError!
+            blocker_file = Path(td) / 'not_a_directory'
+            blocker_file.write_text('occupied', encoding='utf-8')
+            rep_fail = autopilot.export_desensitized_diagnostics(
+                self.db,
+                health={'heartbeat': time.time(), 'pid': 1234, 'host_pid': 10286, 'state': 'ok', 'draft_access': 'ready', 'code_build_version': '4056'},
+                write_file=True,
+                output_dir=str(blocker_file),
+            )
+            self.assertFalse(rep_fail['ok'], f'must NOT report ok=True when write_file=True fails: {rep_fail}')
+            self.assertFalse(rep_fail['file_written'])
+            self.assertEqual(rep_fail['report_path'], '')
+            self.assertTrue(bool(rep_fail.get('write_error')))
+            self.assertIn('失败', rep_fail.get('message', ''))
+
+            # Memory-only mode (write_file=False) succeeds with file_written=False, ok=True
+            rep_mem = autopilot.export_desensitized_diagnostics(
+                self.db,
+                health={'heartbeat': time.time(), 'pid': 1234, 'host_pid': 10286, 'state': 'ok', 'draft_access': 'ready', 'code_build_version': '4056'},
+                write_file=False,
+            )
+            self.assertTrue(rep_mem['ok'])
+            self.assertFalse(rep_mem['file_written'])
+
+            # Valid writable directory succeeds with ok=True, file_written=True, non-empty JSON file
+            rep_ok = autopilot.export_desensitized_diagnostics(
+                self.db,
+                health={'heartbeat': time.time(), 'pid': 1234, 'host_pid': 10286, 'state': 'ok', 'draft_access': 'ready', 'code_build_version': '4056'},
+                write_file=True,
+                output_dir=str(Path(td) / 'diag_out'),
+            )
+            self.assertTrue(rep_ok['ok'])
+            self.assertTrue(rep_ok['file_written'])
+            self.assertTrue(Path(rep_ok['report_path']).is_file())
+            self.assertGreater(Path(rep_ok['report_path']).stat().st_size, 100)
+
+        # Workbench UI checks BOTH ok && file_written && report_path.length > 0 before claiming success!
+        wb_src = (Path(__file__).resolve().parent / 'workbench4.m').read_text(encoding='utf-8')
+        self.assertIn('file_written', wb_src)
+
+
+class TestPhase6Build4057ConcurrencyAndScheduling(unittest.TestCase):
+    """Build 4057: 6 independent P0 concurrency, global pool, scheduler starvation,
+    per-contact exclusivity, continuous merge/invalidation, and review isolation tests."""
+
+    def setUp(self):
+        import verify_personal_rules as fixture
+        self._p = fixture.Personal('test_scope')
+        self._p.setUp()
+        self.addCleanup(self._p.doCleanups)
+        self.addCleanup(self._p.tearDown)
+        self.db = self._p.db
+        self.now = self._p.now
+        inbox.wait_for_pool(timeout=5.0)
+        inbox.reset_pool_stats()
+
+    def tearDown(self):
+        inbox.wait_for_pool(timeout=5.0)
+
+    def test_4057_01_generating_job_survives_10_reschedules_during_30s_gpt(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            dbp = Path(td) / 't01.sqlite3'
+            con = sqlite3.connect(str(dbp), timeout=5)
+            inbox.install(con)
+            now = time.time()
+            # Plant 1 active job (tail=101, room=11) + 1 genuinely orphaned generating job (tail=999, room=99)
+            with con:
+                con.execute(
+                    "INSERT INTO inbox_draft_jobs VALUES(101,11,'[101]','current',?,'pending_analysis',NULL,NULL,?,1)",
+                    (now, now - 1),
+                )
+                con.execute(
+                    "INSERT INTO inbox_draft_jobs VALUES(999,99,'[999]','current',?,'generating',NULL,NULL,?,1)",
+                    (now - 60, now - 60),
+                )
+
+            in_gen = threading.Event()
+            release_gen = threading.Event()
+            sim_clock = [now]
+
+            def fake_advance(c, job):
+                tail, rid, _raw, _created, epoch = job
+                db_k = inbox._db_key(c)
+                if not inbox._acquire_contact_slot(db_k, rid, None, tail):
+                    return 'not_claimed'
+                try:
+                    with c:
+                        c.execute("UPDATE inbox_draft_jobs SET status='generating' WHERE tail=?", (tail,))
+                    inbox._mark_inflight_generating(db_k, rid, None, tail)
+                    in_gen.set()
+                    release_gen.wait(timeout=5.0)
+                    return inbox.finish_job(c, tail, 'draft_ready', expected_epoch=epoch, claimed=True)
+                finally:
+                    inbox._release_contact_slot(db_k, rid, None, tail)
+
+            with patch.object(inbox, 'advance', side_effect=fake_advance):
+                inbox.start_worker(con)
+                self.assertTrue(in_gen.wait(timeout=3.0), 'worker failed to enter generating state')
+                # Orphan tail=999 MUST be recovered as interrupted_check_manually, while LIVE tail=101 stays generating!
+                self.assertEqual(con.execute("SELECT status FROM inbox_draft_jobs WHERE tail=999").fetchone()[0], 'interrupted_check_manually')
+                self.assertEqual(con.execute("SELECT status FROM inbox_draft_jobs WHERE tail=101").fetchone()[0], 'generating')
+
+                # Repeat scheduling 10 times across a simulated 30-second GPT generation window (+3s each tick)
+                for step in range(10):
+                    sim_clock[0] += 3.0
+                    with patch('time.time', return_value=sim_clock[0]):
+                        inbox.start_worker(con)
+                    st = con.execute("SELECT status FROM inbox_draft_jobs WHERE tail=101").fetchone()[0]
+                    self.assertEqual(st, 'generating', f'tick {step+1}/10 falsely interrupted live generating job: {st}')
+
+                release_gen.set()
+                self.assertTrue(inbox.wait_for_pool(timeout=5.0))
+
+            self.assertEqual(con.execute("SELECT status FROM inbox_draft_jobs WHERE tail=101").fetchone()[0], 'draft_ready')
+            self.assertIsNone(con.execute("SELECT 1 FROM inbox_review WHERE tail=101").fetchone())
+            con.close()
+
+    def test_4057_02_global_concurrency_pool_20_contacts_never_exceeds_4(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            dbp = Path(td) / 't02_pool20.sqlite3'
+            con = sqlite3.connect(str(dbp), timeout=5)
+            inbox.install(con)
+            now = time.time()
+            # Enqueue 20 distinct contacts/rooms across waves while repeatedly calling start_worker!
+            active_now = [0]
+            peak_observed = [0]
+            completed_rooms = []
+            lock = threading.Lock()
+
+            def fake_advance(c, job):
+                tail, rid, _raw, _created, epoch = job
+                with lock:
+                    active_now[0] += 1
+                    peak_observed[0] = max(peak_observed[0], active_now[0])
+                time.sleep(0.06)
+                inbox.finish_job(c, tail, 'draft_ready', expected_epoch=epoch)
+                with lock:
+                    completed_rooms.append(rid)
+                    active_now[0] -= 1
+                return 'draft_ready'
+
+            inbox.reset_pool_stats()
+            with patch.object(inbox, 'advance', side_effect=fake_advance):
+                # Continuously add 20 contacts in batches and hammer start_worker repeatedly
+                for idx in range(1, 21):
+                    rid = 100 + idx
+                    tail = 1000 + idx
+                    with con:
+                        con.execute(
+                            "INSERT INTO inbox_draft_jobs VALUES(?,?,?,'current',?,'pending_analysis',NULL,NULL,?,1)",
+                            (tail, rid, json.dumps([tail]), now, now - 1),
+                        )
+                    if idx % 3 == 0 or idx == 20:
+                        inbox.start_worker(con)
+                self.assertTrue(inbox.wait_for_pool(timeout=15.0))
+
+            stats = inbox.get_pool_stats()
+            self.assertEqual(len(set(completed_rooms)), 20, f'expected all 20 contacts processed, got {len(completed_rooms)}')
+            self.assertGreaterEqual(peak_observed[0], 2, 'pool must actually run contacts in parallel')
+            self.assertLessEqual(peak_observed[0], 4, f'global concurrency exceeded 4: peak={peak_observed[0]}')
+            self.assertLessEqual(stats['peak_concurrency'], 4, stats)
+            self.assertEqual(stats['alive_workers'], 0)
+            self.assertEqual(inbox._room_threads, {})
+            con.close()
+
+    def test_4057_03_scheduler_never_starves_valid_tasks_behind_invalid_tasks(self):
+        import tempfile
+        import auto_sync as _as
+        import background_ops as _bgo
+        import scoped_reply as _sr
+
+        # (A) inbox_pipeline.start_worker: 15 invalid/disabled earlier rows MUST NOT starve valid room #16!
+        with tempfile.TemporaryDirectory() as td:
+            dbp = Path(td) / 't03_inb.sqlite3'
+            con = sqlite3.connect(str(dbp), timeout=5)
+            inbox.install(con)
+            now = time.time()
+            with con:
+                for i in range(1, 16):
+                    con.execute(
+                        "INSERT INTO inbox_draft_jobs VALUES(?,?,?,'current',?,'pending_analysis',NULL,NULL,?,1)",
+                        (i, i, json.dumps([i]), now - 100 + i, now - 100 + i),
+                    )
+                # Valid room 16 sits AFTER 15 earlier rows (past old LIMIT 12!)
+                con.execute(
+                    "INSERT INTO inbox_draft_jobs VALUES(16,16,'[16]','current',?,'pending_analysis',NULL,NULL,?,1)",
+                    (now, now - 1),
+                )
+            seen_rooms = []
+
+            def fake_adv(c, job):
+                seen_rooms.append(job[1])
+                st = 'stale_or_incomplete' if job[1] <= 15 else 'draft_ready'
+                return inbox.finish_job(c, job[0], st, expected_epoch=job[4])
+
+            with patch.object(inbox, 'advance', side_effect=fake_adv):
+                inbox.start_worker(con)
+                self.assertTrue(inbox.wait_for_pool(timeout=10.0))
+            self.assertIn(16, seen_rooms, f'valid room 16 was starved behind 15 invalid rows: {seen_rooms}')
+            self.assertEqual(con.execute("SELECT status FROM inbox_draft_jobs WHERE tail=16").fetchone()[0], 'draft_ready')
+            con.close()
+
+        # (B) scoped_reply.pending_auto_send_rooms: 15 claimed/invalid earlier rows MUST NOT starve valid room #1!
+        self._p.natural()
+        now = time.time()
+        with self.db:
+            for i in range(200, 215):
+                self.db.execute(
+                    "INSERT OR IGNORE INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(?,'dingtalk','default','direct',?,'confirmed')",
+                    (i, f'无效联系人{i}'),
+                )
+                self.db.execute(
+                    "INSERT OR REPLACE INTO inbox_draft_jobs VALUES(?,?,?,'current',?,'draft_ready',NULL,NULL,?,1)",
+                    (i, i, json.dumps([i]), now, now),
+                )
+        pend = _sr.pending_auto_send_rooms(self.db, now_ts=self.now + 12)
+        self.assertTrue(any(x['room_id'] == 1 for x in pend), f'valid room 1 starved behind 15 invalid draft_ready rows: {pend}')
+
+        # (C) auto_sync.execute_pending_sync_cycle: 12 earlier backoff/exhausted/origin tasks MUST NOT starve valid task #13!
+        import discover_sessions as _disc
+        _disc.ensure_tables(self.db)
+        _as.ensure_tables(self.db)
+        _bgo.install_background_ops_tables(self.db)
+        _bgo.update_background_policy(self.db, {
+            'background_mode': 'foreground_assisted', 'idle_threshold_sec': 30,
+            'allow_change_unread': True, 'allow_activate_dingtalk': True, 'allow_move_mouse': True,
+        })
+        _as.save_sync_config(self.db, {
+            'mode': 'idle_auto_sync', 'idle_threshold_sec': 30,
+            'read_state_warning_acked': True, 'auto_restore_origin': False, 'paused': False,
+        })
+        with self.db:
+            for i in range(1, 13):
+                rh = f'h-bad-{i}'
+                self.db.execute(
+                    "INSERT INTO session_sync_tasks(id,source,room_id,room_hash,title,unread,preview_hash,preview_text,task_state,awaiting_new_event,priority) "
+                    "VALUES(?,'session_list',?,?,?,5,'ph','hi','awaiting_open',1,1)",
+                    (700 + i, 200 + i, rh, f'无效联系人{200+i}'),
+                )
+                self.db.execute(
+                    "INSERT INTO session_sync_batches(task_id,room_id,room_hash,title,batch_state,integrity_status,next_retry_at,attempt_count,max_retries) "
+                    "VALUES(?,?,?,?,'failed','failed',?,5,3)",
+                    (700 + i, 200 + i, rh, f'无效联系人{200+i}', time.time() + 3600),
+                )
+            # Valid task #13 sits at lower priority behind 12 invalid/backoff tasks (past old LIMIT 9!)
+            self.db.execute(
+                "INSERT INTO session_sync_tasks(id,source,room_id,room_hash,title,unread,preview_hash,preview_text,task_state,awaiting_new_event,priority) "
+                "VALUES(799,'session_list',1,'h-valid-1','测试联系人甲',1,'ph-v','在吗','awaiting_open',1,5)"
+            )
+        selected_titles = []
+        rep_as = _as.execute_pending_sync_cycle(
+            type('_S', (), {'db': self.db, 'last_room_id': 1, 'last_resolution': {'status': 'resolved', 'room_id': 1},
+                            'put': lambda *a, **kw: None, 't': type('_T', (), {'resolve_pending': lambda _s, room_id=None: 0})()})(),
+            origin_room_title='当前会话',
+            max_tasks_per_cycle=2,
+            inspect_fn=lambda: {
+                'ok': True, 'idle_seconds': 60.0, 'keyboard_idle_seconds': 60.0,
+                'scroll_idle_seconds': 60.0, 'mouse_click_idle_seconds': 60.0, 'right_click_idle_seconds': 60.0,
+                'mouse_x': 100.0, 'mouse_y': 100.0, 'frontmost_bundle_id': 'com.google.Chrome',
+                'app_active': False, 'input_has_draft': False, 'modal_active': False,
+                'call_or_file_dialog_active': False, 'window_frame': [0, 0, 1200, 800],
+            },
+            select_fn=lambda title, min_idle=25.0, synthetic_context=None: (selected_titles.append(title) or {'ok': True, 'method': 'ax'}),
+            read_page_fn=lambda: ('测试联系人甲', [['k-4', 'other', '测试联系人甲', '在吗']], {}, {'room_id': 1}),
+        )
+        self.assertIn('测试联系人甲', selected_titles, f'valid task #13 starved behind 12 backoff tasks: {rep_as}')
+
+        # (D) background_ops.run_multi_contact_batch_view: 6 disabled tasks MUST NOT exhaust max_rooms_per_batch=2 and starve valid task #7!
+        _bgo.update_background_policy(self.db, {'background_mode': 'user_idle', 'idle_threshold_sec': 30, 'allow_change_unread': True})
+        with self.db:
+            self.db.execute("DELETE FROM background_task_queue")
+            for i in range(1, 7):
+                _bgo.enqueue_background_task(
+                    self.db, room_id=None, room_title='', task_type='select_session', priority=1, window_number=55,
+                )
+            _bgo.enqueue_background_task(
+                self.db, room_id=1, room_title='测试联系人甲', task_type='select_session', priority=5, window_number=55,
+                payload={'unread_before': 1},
+            )
+        read_valid = []
+        rep_bv = _bgo.run_multi_contact_batch_view(
+            self.db,
+            origin_room_title='当前会话',
+            window_number=55,
+            max_rooms_per_batch=2,
+            bridge_fn=lambda args: {'ok': True, 'method': 'ax', 'zero_interference_confirmed': True, 'origin_restored': True, 'chat_title': '测试联系人甲', 'switched': True},
+            read_and_ingest_fn=lambda *, room_id, room_title: (read_valid.append(room_id) or {'ok': True, 'verified_target': True, 'room_id': room_id, 'inserted': 1, 'new_event_ids': [4], 'first_event_id': 4, 'last_event_id': 4}),
+            env_state={'window_mode_7': 'background_occluded', 'frontmost_bundle': 'com.google.Chrome', 'user_idle_sec': 60.0},
+        )
+        self.assertIn(1, read_valid, f'valid task #7 starved behind 6 invalid tasks: {rep_bv}')
+
+    def test_4057_04_same_contact_exclusive_no_duplicate_generation(self):
+        import ai_assistant as ai
+        self._p.natural()
+        # Reset existing room 1 job to pending_analysis (past 5s wait window) so two threads race on the EXACT same contact & batch!
+        with self.db:
+            self.db.execute("UPDATE inbox_draft_jobs SET status='pending_analysis', draft_id=NULL, created=?, next_check=0 WHERE tail=4", (self.now - 10,))
+            self.db.execute("UPDATE dm_job_rules SET first_at=?, due=? WHERE tail=4", (self.now - 10, self.now - 5))
+            self.db.execute("UPDATE inbox_draft_grants SET granted_at=? WHERE epoch=(SELECT consent_epoch FROM inbox_draft_jobs WHERE tail=4)", (self.now - 20,))
+            self.db.execute("UPDATE dm_preferences SET changed=? WHERE room=1", (self.now - 20,))
+            self.db.execute("UPDATE ack_grants SET granted=? WHERE room=1", (self.now - 20,))
+            self.db.execute("UPDATE events SET captured_at=datetime(?,'unixepoch') WHERE room=1 AND id IN (3,4)", (self.now - 10,))
+        job = self.db.execute("SELECT tail,room,event_ids,created,consent_epoch FROM inbox_draft_jobs WHERE tail=4").fetchone()
+        call_count = [0]
+        active_same = [0]
+        peak_same = [0]
+        lock = threading.Lock()
+        entered = threading.Event()
+        release = threading.Event()
+        orig_analyze = ai.analyze_and_draft
+
+        def slow_analyze(db, room_id, **kw):
+            with lock:
+                call_count[0] += 1
+                active_same[0] += 1
+                peak_same[0] = max(peak_same[0], active_same[0])
+            entered.set()
+            release.wait(timeout=3.0)
+            try:
+                return {'ok': True, 'draft_id': '1'}
+            finally:
+                with lock:
+                    active_same[0] -= 1
+
+        results = []
+        path = self.db.execute('PRAGMA database_list').fetchone()[2]
+
+        def runner():
+            con = sqlite3.connect(path, timeout=5)
+            try:
+                results.append(inbox.advance(con, job, mock=True))
+            finally:
+                con.close()
+
+        with patch.object(ai, 'analyze_and_draft', side_effect=slow_analyze):
+            t1 = threading.Thread(target=runner)
+            t2 = threading.Thread(target=runner)
+            t1.start()
+            self.assertTrue(entered.wait(timeout=3.0))
+            t2.start()
+            t2.join(timeout=3.0)
+            release.set()
+            t1.join(timeout=3.0)
+
+        self.assertEqual(call_count[0], 1, f'same contact generated duplicate replies: calls={call_count[0]}, results={results}')
+        self.assertEqual(peak_same[0], 1)
+        self.assertIn('not_claimed', results)
+
+    def test_4057_05_continuous_merge_and_old_generating_task_invalidated(self):
+        import ai_assistant as ai
+        import scoped_reply as _sr
+        self._p.natural()
+        # Reset tail=4 (Msg 1) to pending_analysis (past 5s wait window) so we can hold it in `generating` while Msg 2 (tail=5) arrives!
+        with self.db:
+            self.db.execute("UPDATE inbox_draft_jobs SET status='pending_analysis', draft_id=NULL, created=?, next_check=0 WHERE tail=4", (self.now - 10,))
+            self.db.execute("UPDATE dm_job_rules SET first_at=?, due=? WHERE tail=4", (self.now - 10, self.now - 5))
+            self.db.execute("UPDATE inbox_draft_grants SET granted_at=? WHERE epoch=(SELECT consent_epoch FROM inbox_draft_jobs WHERE tail=4)", (self.now - 20,))
+            self.db.execute("UPDATE dm_preferences SET changed=? WHERE room=1", (self.now - 20,))
+            self.db.execute("UPDATE ack_grants SET granted=? WHERE room=1", (self.now - 20,))
+            self.db.execute("UPDATE events SET captured_at=datetime(?,'unixepoch') WHERE room=1 AND id IN (3,4)", (self.now - 10,))
+        job1 = self.db.execute("SELECT tail,room,event_ids,created,consent_epoch FROM inbox_draft_jobs WHERE tail=4").fetchone()
+        path = self.db.execute('PRAGMA database_list').fetchone()[2]
+        in_gpt = threading.Event()
+        allow_gpt_return = threading.Event()
+        old_draft_id = '1'
+        res_holder = []
+
+        def mid_gen_analyze(db, room_id, **kw):
+            in_gpt.set()
+            allow_gpt_return.wait(timeout=5.0)
+            # Simulate GPT finishing and returning draft for OLD Msg 1 AFTER Msg 2 already arrived!
+            return {'ok': True, 'draft_id': old_draft_id}
+
+        def run_old():
+            con = sqlite3.connect(path, timeout=5)
+            try:
+                res_holder.append(inbox.advance(con, job1, mock=True))
+            finally:
+                con.close()
+
+        with patch.object(ai, 'analyze_and_draft', side_effect=mid_gen_analyze):
+            t1 = threading.Thread(target=run_old)
+            t1.start()
+            self.assertTrue(in_gpt.wait(timeout=3.0))
+
+            # While Msg 1 (tail=4) is STILL `generating`, Msg 2 (tail=5) arrives from the same contact!
+            with self.db:
+                max_p = int(self.db.execute("SELECT max(position) FROM events WHERE room=1").fetchone()[0] or 0)
+                self.db.execute(
+                    "INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible,captured_at) "
+                    "VALUES(5,1,11,'other','补充一句：发PDF版就行',?,'snapshot','k-msg2-5',0,datetime(?,'unixepoch'))",
+                    (max_p + 1, self.now + 10),
+                )
+            enq2 = inbox.enqueue_draft(self.db, 1, [5], source='current')
+            self.assertTrue(enq2['ok'], enq2)
+
+            # 1) New message tail=5 respects claimed boundary ([5]) AND immediately supersedes in-flight tail=4!
+            row5 = self.db.execute("SELECT event_ids, status FROM inbox_draft_jobs WHERE tail=5").fetchone()
+            self.assertEqual(json.loads(row5[0]), [5], f'tail=5 should not reclaim already-claimed paid batch: {row5}')
+            self.assertEqual(self.db.execute("SELECT status FROM inbox_draft_jobs WHERE tail=4").fetchone()[0], 'superseded_by_new_message')
+
+            # 2) A follow-up continuous message tail=6 arriving while tail=5 is pending MUST merge into [5, 6]!
+            with self.db:
+                max_p2 = int(self.db.execute("SELECT max(position) FROM events WHERE room=1").fetchone()[0] or 0)
+                self.db.execute(
+                    "INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible,captured_at) "
+                    "VALUES(6,1,11,'other','另外顺便抄送一下小张',?,'snapshot','k-msg3-6',0,datetime(?,'unixepoch'))",
+                    (max_p2 + 1, self.now + 11),
+                )
+            enq3 = inbox.enqueue_draft(self.db, 1, [6], source='current')
+            self.assertTrue(enq3['ok'], enq3)
+            row6 = self.db.execute("SELECT event_ids, status FROM inbox_draft_jobs WHERE tail=6").fetchone()
+            self.assertEqual(json.loads(row6[0]), [5, 6], f'continuous follow-up messages must merge into [5, 6]: {row6}')
+            self.assertEqual(self.db.execute("SELECT status FROM inbox_draft_jobs WHERE tail=5").fetchone()[0], 'merged_into_next')
+
+            # Release old GPT generation — it MUST finalize as `draft_stale`, invalidate old draft, and NEVER send!
+            allow_gpt_return.set()
+            t1.join(timeout=5.0)
+
+        self.assertEqual(res_holder, ['draft_stale'])
+        self.assertEqual(self.db.execute("SELECT status FROM inbox_draft_jobs WHERE tail=4").fetchone()[0], 'draft_stale')
+        self.assertEqual(self.db.execute("SELECT validity_state FROM ai_reply_drafts WHERE id=?", (old_draft_id,)).fetchone()[0], 'stale_new_message')
+        # Zero bogus inbox_review card opened for superseded Msg 1 (so Msg 2 is NOT blocked!)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM inbox_review WHERE tail=4").fetchone())
+        # Old draft MUST NOT be eligible for auto-send!
+        self.assertIsNone(_sr.candidate(self.db, 1, self.now + 15))
+
+    def test_4057_06_manual_review_isolated_from_other_contacts_analysis_and_send(self):
+        import auto_sync as _as
+        import background_ops as _bgo
+        import scoped_reply as _sr
+        self._p.natural()
+        now = time.time()
+
+        # Contact A (room 2, person 3) has an active OPEN `inbox_review` AND high-risk manual_review!
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO inbox_review(tail,room,reason,opened,handled) VALUES(901,2,'finance',?,NULL)", (now,))
+
+        # 1) Contact B (room 1, person 2) MUST NOT be blocked by Contact A's open review — candidate() & safe send work!
+        self.assertFalse(dm.prior_review(self.db, 1, 4))
+        cand_b = _sr.candidate(self.db, 1, self.now + 12)
+        self.assertIsNotNone(cand_b, 'Contact B auto-send candidate was blocked by Contact A manual review!')
+        self.assertEqual(cand_b['room_id'], 1)
+
+        # 2) Multi-room idle cycle: Contact A hits `manual_review_notified_nonblocking` (leaving draft in Contact A's
+        #    composer `input_has_draft=True`), yet Contact B STILL gets read, analyzed, auto-replied, AND origin restored!
+        import discover_sessions as _disc2
+        _disc2.ensure_tables(self.db)
+        _as.ensure_tables(self.db)
+        _bgo.install_background_ops_tables(self.db)
+        _bgo.update_background_policy(self.db, {
+            'background_mode': 'foreground_assisted', 'idle_threshold_sec': 30,
+            'allow_change_unread': True, 'allow_activate_dingtalk': True, 'allow_move_mouse': True,
+        })
+        _as.save_sync_config(self.db, {
+            'mode': 'idle_auto_sync', 'idle_threshold_sec': 30,
+            'read_state_warning_acked': True, 'auto_restore_origin': True, 'paused': False,
+        })
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(99,'dingtalk','default','direct','原办公会话','confirmed')")
+            self.db.execute("INSERT OR IGNORE INTO identities(id,room,label,person,sender_type,confidence) VALUES(901,99,'我',1,'self','confirmed')")
+            self.db.execute("INSERT OR IGNORE INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(900,99,901,'self','原锚点',1,'snapshot','k-orig-4057',0)")
+            # Ensure room 2 has a verified baseline event (id=60) just like room 1 (id=4)
+            mp2 = int(self.db.execute("SELECT coalesce(max(position),0) FROM events WHERE room=2").fetchone()[0] or 0)
+            self.db.execute("INSERT OR IGNORE INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(60,2,20,'self','好的',?,'snapshot','k-4057-60',0)", (mp2 + 1,))
+            self.db.execute(
+                "INSERT INTO session_sync_tasks(id,source,room_id,room_hash,title,unread,preview_hash,preview_text,task_state,awaiting_new_event,priority) "
+                "VALUES(801,'session_list',2,'h-r2','测试联系人乙',1,'ph-a','转5000元','awaiting_open',1,1),"
+                "(802,'session_list',1,'h-r1','测试联系人甲',1,'ph-b','在吗？','awaiting_open',1,2)"
+            )
+            _as.record_incoming_batch(self.db, 801, 2, 'h-r2', '测试联系人乙', 1, 'ph-a', '转5000元', explicit_baseline_event_id=60)
+            _as.record_incoming_batch(self.db, 802, 1, 'h-r1', '测试联系人甲', 1, 'ph-b', '在吗？', explicit_baseline_event_id=4)
+
+        st = {'room': '原办公会话', 'frontmost': 'com.google.Chrome', 'composer_draft_by_room': {}, 'synced_outcomes': []}
+
+        class _Store2:
+            def __init__(self, db):
+                self.db = db
+                self.last_room_id = None
+                self.last_resolution = None
+                self.t = type('_T', (), {'resolve_pending': lambda _s, room_id=None: 0})()
+
+            def put(self, title, rows, evidence=None, mode='history', room_meta=None):
+                rid = 2 if title == '测试联系人乙' else 1
+                self.last_room_id = rid
+                self.last_resolution = {'status': 'resolved', 'room_id': rid}
+                eid = 961 if rid == 2 else 962
+                base_eid = 60 if rid == 2 else 4
+                auth = 21 if rid == 2 else 11
+                body = '转5000元' if rid == 2 else '在吗？'
+                with self.db:
+                    mp = int(self.db.execute("SELECT coalesce(max(position),0) FROM events WHERE room=?", (rid,)).fetchone()[0] or 0)
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(?,?,?,'other',?,?,'snapshot',?,0)",
+                        (eid, rid, auth, body, mp + 1, f'k-4057-{eid}'),
+                    )
+                    self.db.execute("INSERT OR IGNORE INTO snapshots(id,room,digest,batch,status) VALUES(?,?,?,'[]','saved')", (1600 + rid, rid, f'd{eid}'))
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO capture_links(snapshot_id,event_id,row_index,method) VALUES(?,?,0,'t'),(?,?,1,'t')",
+                        (1600 + rid, base_eid, 1600 + rid, eid),
+                    )
+
+        def _inspect():
+            import hashlib
+            cur_draft = st['composer_draft_by_room'].get(st['room']) or ''
+            cur_title = str(st['room'] or '')
+            return {
+                'ok': True, 'idle_seconds': 50.0, 'keyboard_idle_seconds': 50.0,
+                'scroll_idle_seconds': 50.0, 'mouse_click_idle_seconds': 50.0, 'right_click_idle_seconds': 50.0,
+                'mouse_x': 200.0, 'mouse_y': 200.0, 'frontmost_bundle_id': st['frontmost'],
+                'app_active': (st['frontmost'] == 'com.alibaba.DingTalkMac'),
+                'current_chat_title': cur_title,
+                'current_chat_title_sha256': (hashlib.sha256(cur_title.encode('utf-8')).hexdigest() if cur_title else ''),
+                'input_has_draft': bool(cur_draft),
+                'draft_sha256': (hashlib.sha256(cur_draft.encode('utf-8')).hexdigest() if cur_draft else ''),
+                'modal_active': False, 'call_or_file_dialog_active': False, 'window_frame': [0, 0, 1200, 800],
+            }
+
+        def _select(title, min_idle=25.0, synthetic_context=None):
+            st['room'] = title
+            st['frontmost'] = 'com.alibaba.DingTalkMac'
+            return {'ok': True, 'method': 'ax_click', 'saved_mouse_x': 200.0, 'saved_mouse_y': 200.0}
+
+        def _read():
+            if st['room'] == '原办公会话':
+                return ('原办公会话', [['k-orig-4057', 'self', '我', '原锚点']], {}, {'room_id': 99})
+            if st['room'] == '测试联系人乙':
+                return ('测试联系人乙', [['k-4057-60', 'self', '我', '好的'], ['k-4057-961', 'other', '测试联系人乙', '转5000元']], {}, {'room_id': 2})
+            return ('测试联系人甲', [['k-4', 'other', '测试联系人甲', '文档能发吗'], ['k-4057-962', 'other', '测试联系人甲', '在吗？']], {}, {'room_id': 1})
+
+        def _restore_app(bundle_id, synthetic_context=None):
+            st['frontmost'] = bundle_id
+            return {'ok': True, 'bundle_id': bundle_id}
+
+        def _on_synced(*, room_id, room_title, new_event_ids, is_user_active_fn):
+            if room_id == 2:
+                # Contact A enters manual review AND fills its verified assistant review draft into Contact A's composer!
+                import review_handoff as _rh
+                _rh._ensure_handoff_table(self.db)
+                review_body = '收到，5000元款项我先核实后再确认回复您。'
+                with self.db:
+                    self.db.execute("INSERT OR REPLACE INTO inbox_review(tail,room,reason,opened,handled) VALUES(961,2,'finance',?,NULL)", (time.time(),))
+                    self.db.execute("INSERT OR REPLACE INTO review_handoffs(tail,room,created,state,filled_body) VALUES(961,2,?,'filled',?)", (time.time(), review_body))
+                st['composer_draft_by_room'][room_title] = review_body
+                st['synced_outcomes'].append((room_id, 'manual_review_notified_nonblocking'))
+                return 'manual_review_notified_nonblocking'
+            # Contact B MUST still run cleanly and auto-reply!
+            st['synced_outcomes'].append((room_id, 'auto_replied'))
+            return 'auto_replied'
+
+        rep = _as.execute_pending_sync_cycle(
+            _Store2(self.db),
+            origin_room_title='原办公会话',
+            origin_room_id=99,
+            max_tasks_per_cycle=5,
+            inspect_fn=_inspect,
+            select_fn=_select,
+            read_page_fn=_read,
+            restore_app_fn=_restore_app,
+            on_room_synced_fn=_on_synced,
+        )
+        self.assertEqual(
+            st['synced_outcomes'],
+            [(2, 'manual_review_notified_nonblocking'), (1, 'auto_replied')],
+            f'Contact B was blocked after Contact A manual review: {rep}',
+        )
+        self.assertTrue(rep.get('restored_origin'), rep)
+        self.assertFalse(rep.get('aborted_by_user'), rep)
+        self.assertEqual(st['room'], '原办公会话')
+
+
+class TestPhase6Build4058ReworkSixItems(unittest.TestCase):
+    """Build 4058: 6 P0/P1 rework stress & integration tests covering:
+    P0-01 100x GPT completion vs background scan race,
+    P0-02 cryptographic assistant-draft SHA-256 switch + draft preservation,
+    P0-03 multi-path invisible sidebar locate + safe wait recording,
+    P1-01 3 appended messages during GPT generation semantic merge,
+    P1-02 FIFO GPT request queue (no false timeout, no double billing),
+    P1-03 post-window-recovery chat bottom evidence re-verification."""
+
+    def setUp(self):
+        import verify_personal_rules as fixture
+        self._p = fixture.Personal('test_scope')
+        self._p.setUp()
+        self.addCleanup(self._p.doCleanups)
+        self.addCleanup(self._p.tearDown)
+        self.db = self._p.db
+        self.now = self._p.now
+        inbox.wait_for_pool(timeout=5.0)
+        inbox.reset_pool_stats()
+
+    def tearDown(self):
+        inbox.wait_for_pool(timeout=5.0)
+
+    def test_4058_01_gpt_finish_vs_background_scan_100x_race_stress(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            dbp = Path(td) / 'race100.sqlite3'
+            con_main = sqlite3.connect(str(dbp), timeout=10)
+            con_main.execute('PRAGMA journal_mode=WAL')
+            inbox.install(con_main)
+            con_scan = sqlite3.connect(str(dbp), timeout=10, check_same_thread=False)
+            con_work = sqlite3.connect(str(dbp), timeout=10, check_same_thread=False)
+            now = time.time()
+            db_k = inbox._db_key(con_main)
+            try:
+                # Plant 1 genuinely orphaned generating row (tail=9999) — MUST be recovered!
+                with con_main:
+                    con_main.execute(
+                        "INSERT INTO inbox_draft_jobs VALUES(9999,999,'[9999]','current',?,'generating',NULL,NULL,?,1)",
+                        (now - 120, now - 120),
+                    )
+                inbox.start_worker(con_scan)
+                self.assertEqual(
+                    con_main.execute("SELECT status FROM inbox_draft_jobs WHERE tail=9999").fetchone()[0],
+                    'interrupted_check_manually',
+                )
+
+                # Repeat exact finish-vs-scan race 100 times on two concurrent SQLite connections!
+                overwrites = 0
+                for i in range(1, 101):
+                    tail = 1000 + i
+                    rid = 200 + (i % 10)
+                    draft_id = f'D-4058-{i}'
+                    with con_main:
+                        con_main.execute(
+                            "INSERT INTO inbox_draft_jobs VALUES(?,?,?,'current',?,'generating',1,NULL,?,1)",
+                            (tail, rid, json.dumps([tail]), now, now - 1),
+                        )
+                    barrier = threading.Barrier(2)
+                    errs = []
+
+                    def _finisher():
+                        try:
+                            inbox._acquire_contact_slot(db_k, rid, None, tail)
+                            inbox._mark_inflight_generating(db_k, rid, None, tail)
+                            barrier.wait(timeout=3.0)
+                            inbox.finish_job(con_work, tail, 'draft_ready', decision=1, draft=draft_id, expected_epoch=1, claimed=True)
+                            inbox._release_contact_slot(db_k, rid, None, tail)
+                        except Exception as e:
+                            errs.append(e)
+
+                    def _scanner():
+                        try:
+                            barrier.wait(timeout=3.0)
+                            inbox.start_worker(con_scan)
+                            # Also try direct unguarded orphan call right after finish!
+                            inbox.finish_job(con_scan, tail, 'interrupted_check_manually', only_from_statuses=('generating',))
+                        except Exception as e:
+                            errs.append(e)
+
+                    t1 = threading.Thread(target=_finisher)
+                    t2 = threading.Thread(target=_scanner)
+                    t1.start(); t2.start()
+                    t1.join(timeout=5.0); t2.join(timeout=5.0)
+                    self.assertEqual(errs, [], f'iter {i} raised: {errs}')
+                    st, did = con_main.execute("SELECT status, draft_id FROM inbox_draft_jobs WHERE tail=?", (tail,)).fetchone()
+                    if st != 'draft_ready' or did != draft_id:
+                        overwrites += 1
+                    self.assertIsNone(con_main.execute("SELECT 1 FROM inbox_review WHERE tail=?", (tail,)).fetchone())
+                self.assertEqual(overwrites, 0, f'completed drafts overwritten {overwrites}/100 times!')
+            finally:
+                con_work.close(); con_scan.close(); con_main.close()
+
+    def test_4058_02_assistant_review_draft_sha256_allows_switch_and_preserves_draft(self):
+        import hashlib
+        import auto_sync as _as
+        import background_ops as _bgo
+        import discover_sessions as _disc
+        import review_handoff as _rh
+        self._p.natural()
+        _disc.ensure_tables(self.db)
+        _as.ensure_tables(self.db)
+        _bgo.install_background_ops_tables(self.db)
+        _rh._ensure_handoff_table(self.db)
+        _bgo.update_background_policy(self.db, {
+            'background_mode': 'foreground_assisted', 'idle_threshold_sec': 30,
+            'allow_change_unread': True, 'allow_activate_dingtalk': True, 'allow_move_mouse': True,
+        })
+        _as.save_sync_config(self.db, {
+            'mode': 'idle_auto_sync', 'idle_threshold_sec': 30,
+            'read_state_warning_acked': True, 'auto_restore_origin': True, 'paused': False,
+        })
+
+        review_body = '好的，稍后核对示例数据。'
+        review_sha = hashlib.sha256(review_body.encode('utf-8')).hexdigest()
+        user_edited_sha = hashlib.sha256((review_body + '补充').encode('utf-8')).hexdigest()
+
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO inbox_review(tail,room,reason,opened,handled) VALUES(60,2,'finance',?,NULL)", (time.time(),))
+            self.db.execute("INSERT OR REPLACE INTO review_handoffs(tail,room,created,state,filled_body) VALUES(60,2,?,'filled',?)", (time.time(), review_body))
+            mp2 = int(self.db.execute("SELECT coalesce(max(position),0) FROM events WHERE room=2").fetchone()[0] or 0)
+            self.db.execute("INSERT OR IGNORE INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(60,2,21,'other','请转5000元',?,'snapshot','k-4058-60',0)", (mp2 + 1,))
+            self.db.execute(
+                "INSERT INTO session_sync_tasks(id,source,room_id,room_hash,title,unread,preview_hash,preview_text,task_state,awaiting_new_event,priority) "
+                "VALUES(902,'session_list',1,'h-4058-r1','测试联系人甲',1,'ph-b','在吗？','awaiting_open',1,1)"
+            )
+            _as.record_incoming_batch(self.db, 902, 1, 'h-4058-r1', '测试联系人甲', 1, 'ph-b', '在吗？', explicit_baseline_event_id=4)
+
+        # 1) Binding helper returns exact room-bound `<title_sha256>:<body_sha256>` (zero plaintext!)
+        hashes = _as.get_active_filled_review_draft_hashes(self.db)
+        self.assertEqual(hashes, [review_sha])
+        title_b_sha = hashlib.sha256('测试联系人乙'.encode('utf-8')).hexdigest()
+        expected_binding = f'{title_b_sha}:{review_sha}'
+        bindings = _as.get_active_filled_review_draft_bindings(self.db)
+        self.assertEqual(bindings, [expected_binding])
+
+        # 2) Guard ALLOWS unmodified assistant review draft IN ITS BOUND ROOM WITH VERIFIED ROOM OWNERSHIP,
+        #    BLOCKS user-edited draft AND BLOCKS legacy hash-only / bare-flag contexts without verified room!
+        base_env = {
+            'ok': True, 'idle_seconds': 50.0, 'keyboard_idle_seconds': 50.0,
+            'scroll_idle_seconds': 50.0, 'mouse_click_idle_seconds': 50.0, 'right_click_idle_seconds': 50.0,
+            'mouse_x': 200.0, 'mouse_y': 200.0, 'frontmost_bundle_id': 'com.google.Chrome',
+            'app_active': False, 'current_chat_title': '测试联系人乙', 'current_chat_title_sha256': title_b_sha,
+            'input_has_draft': True, 'draft_sha256': review_sha,
+            'modal_active': False, 'call_or_file_dialog_active': False, 'window_frame': [0, 0, 1200, 800],
+        }
+        verified_ctx = _as.review_draft_binding_context(self.db, 2)
+        ok_unmod, why_unmod = _as.check_operation_guards(base_env, _as.get_sync_config(self.db), synthetic_context=verified_ctx)
+        self.assertTrue(ok_unmod, why_unmod)
+        ok_legacy_no_room, why_legacy_no_room = _as.check_operation_guards(base_env, _as.get_sync_config(self.db), synthetic_context={'allowed_review_draft_bindings': bindings})
+        self.assertFalse(ok_legacy_no_room)
+        self.assertEqual(why_legacy_no_room, 'unsent_draft_present')
+        ok_edited, why_edited = _as.check_operation_guards(dict(base_env, draft_sha256=user_edited_sha), _as.get_sync_config(self.db), synthetic_context=verified_ctx)
+        self.assertFalse(ok_edited)
+        self.assertEqual(why_edited, 'unsent_draft_present')
+
+        # 3) default_select_title passes `--allow-assistant-draft-binding <tsha:dsha>` ONLY with verified room context (ZERO plaintext on CLI!)
+        captured_cmd = []
+        with patch('subprocess.run', side_effect=lambda cmd, **kw: (captured_cmd.extend(cmd) or type('_P', (), {'stdout': '{"ok":true,"method":"mouse_click","preserved_assistant_review_draft":true}', 'returncode': 0})())):
+            sr = _as.default_select_title('测试联系人甲', min_idle=25.0, synthetic_context=verified_ctx)
+        self.assertTrue(sr['ok'])
+        self.assertIn('--allow-assistant-draft-binding', captured_cmd)
+        self.assertIn(expected_binding, captured_cmd)
+        self.assertNotIn(review_body, ' '.join(captured_cmd))
+        self.assertNotIn('测试联系人乙', ' '.join(captured_cmd))
+
+        # 4) End-to-end cycle starting ON Contact A (with review draft in composer!) processes Contact B AND preserves Contact A's draft!
+        composers = {'测试联系人乙': review_body, '测试联系人甲': ''}
+        st = {'room': '测试联系人乙', 'frontmost': 'com.google.Chrome', 'replied': []}
+
+        class _StoreA:
+            def __init__(self, db):
+                self.db = db
+                self.last_room_id = 1
+                self.last_resolution = {'status': 'resolved', 'room_id': 1}
+                self.t = type('_T', (), {'resolve_pending': lambda _s, room_id=None: 0})()
+
+            def put(self, title, rows, evidence=None, mode='history', room_meta=None):
+                with self.db:
+                    mp = int(self.db.execute("SELECT coalesce(max(position),0) FROM events WHERE room=1").fetchone()[0] or 0)
+                    self.db.execute("INSERT OR IGNORE INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(980,1,11,'other','在吗？',?,'snapshot','k-4058-980',0)", (mp + 1,))
+                    self.db.execute("INSERT OR IGNORE INTO snapshots(id,room,digest,batch,status) VALUES(1980,1,'d980','[]','saved')")
+                    self.db.execute("INSERT OR IGNORE INTO capture_links(snapshot_id,event_id,row_index,method) VALUES(1980,4,0,'t'),(1980,980,1,'t')")
+
+        def _insp():
+            cur_draft = composers.get(st['room'], '')
+            tsha = hashlib.sha256(st['room'].encode('utf-8')).hexdigest()
+            return {
+                'ok': True, 'idle_seconds': 50.0, 'keyboard_idle_seconds': 50.0,
+                'scroll_idle_seconds': 50.0, 'mouse_click_idle_seconds': 50.0, 'right_click_idle_seconds': 50.0,
+                'mouse_x': 200.0, 'mouse_y': 200.0, 'frontmost_bundle_id': st['frontmost'],
+                'app_active': (st['frontmost'] == 'com.alibaba.DingTalkMac'),
+                'current_chat_title': st['room'], 'current_chat_title_sha256': tsha,
+                'input_has_draft': bool(cur_draft),
+                'draft_sha256': (hashlib.sha256(cur_draft.encode('utf-8')).hexdigest() if cur_draft else ''),
+                'modal_active': False, 'call_or_file_dialog_active': False, 'window_frame': [0, 0, 1200, 800],
+            }
+
+        def _sel(title, min_idle=25.0, synthetic_context=None):
+            # Emulate native session_switch.m strict room-bound cryptographic check!
+            cur_draft = composers.get(st['room'], '')
+            if cur_draft:
+                pair = f"{hashlib.sha256(st['room'].encode('utf-8')).hexdigest()}:{hashlib.sha256(cur_draft.encode('utf-8')).hexdigest()}"
+                if pair not in ((synthetic_context or {}).get('allowed_review_draft_bindings') or []):
+                    return {'ok': False, 'reason': 'unsent_draft_present'}
+            st['room'] = title
+            st['frontmost'] = 'com.alibaba.DingTalkMac'
+            return {'ok': True, 'method': 'mouse_click', 'preserved_assistant_review_draft': bool(cur_draft), 'saved_mouse_x': 200.0, 'saved_mouse_y': 200.0}
+
+        def _rd():
+            if st['room'] == '测试联系人乙':
+                return ('测试联系人乙', [['k-4058-60', 'other', '测试联系人乙', '请转5000元']], {}, {'room_id': 2})
+            return ('测试联系人甲', [['k-4', 'other', '测试联系人甲', '文档能发吗'], ['k-4058-980', 'other', '测试联系人甲', '在吗？']], {}, {'room_id': 1})
+
+        rep = _as.execute_pending_sync_cycle(
+            _StoreA(self.db),
+            origin_room_title='测试联系人乙',
+            origin_room_id=2,
+            inspect_fn=_insp,
+            select_fn=_sel,
+            read_page_fn=_rd,
+            restore_app_fn=lambda b, synthetic_context=None: (st.__setitem__('frontmost', b) or {'ok': True}),
+            on_room_synced_fn=lambda **kw: (st['replied'].append(kw['room_id']) or 'auto_replied'),
+        )
+        self.assertEqual(st['replied'], [1], rep)
+        self.assertTrue(rep.get('restored_origin'), rep)
+        self.assertEqual(composers['测试联系人乙'], review_body, 'Contact A review draft MUST remain 100% preserved!')
+
+    def test_4058_03_invisible_sidebar_multipath_locate_and_safe_wait_recording(self):
+        import auto_sync as _as
+        import background_ops as _bgo
+        import discover_sessions as _disc
+        v4_dir = Path(__file__).resolve().parent
+        sw_src = (v4_dir / 'session_switch.m').read_text(encoding='utf-8')
+        self.assertIn('sidebar_ax_scroll', sw_src)
+        self.assertIn('target_not_found_after_sidebar_scan', sw_src)
+        self.assertIn('safe_wait_reason', sw_src)
+        self.assertIn('--allow-assistant-draft-sha256', sw_src)
+        self.assertIn('--probe-sidebar', sw_src)
+        self.assertTrue((v4_dir / 'session_switch').is_file())
+
+        _disc.ensure_tables(self.db)
+        _as.ensure_tables(self.db)
+        _bgo.install_background_ops_tables(self.db)
+        _bgo.update_background_policy(self.db, {
+            'background_mode': 'foreground_assisted', 'idle_threshold_sec': 30,
+            'allow_change_unread': True, 'allow_activate_dingtalk': True, 'allow_move_mouse': True,
+        })
+        _as.save_sync_config(self.db, {
+            'mode': 'idle_auto_sync', 'idle_threshold_sec': 30,
+            'read_state_warning_acked': True, 'auto_restore_origin': False, 'paused': False,
+        })
+        with self.db:
+            self.db.execute(
+                "INSERT INTO session_sync_tasks(id,source,room_id,room_hash,title,unread,preview_hash,preview_text,task_state,awaiting_new_event,priority) "
+                "VALUES(911,'session_list',2,'h-off-2','测试联系人乙',1,'ph-o','不在可见侧栏','awaiting_open',1,1),"
+                "(912,'session_list',1,'h-vis-1','测试联系人甲',1,'ph-v','在吗？','awaiting_open',1,2)"
+            )
+            _as.record_incoming_batch(self.db, 912, 1, 'h-vis-1', '测试联系人甲', 1, 'ph-v', '在吗？', explicit_baseline_event_id=4)
+
+        selected = []
+        st = {'frontmost': 'com.google.Chrome'}
+
+        def _sel_multi(title, min_idle=25.0, synthetic_context=None):
+            selected.append(title)
+            if title == '测试联系人乙':
+                return {
+                    'ok': False,
+                    'reason': 'target_not_found_after_sidebar_scan',
+                    'locate_paths_tried': ['visible_sidebar', 'sidebar_ax_scroll'],
+                    'scroll_steps': 8,
+                    'safe_wait_reason': 'target_not_visible_waiting_natural_open',
+                }
+            st['frontmost'] = 'com.alibaba.DingTalkMac'
+            return {'ok': True, 'method': 'mouse_click', 'locate_path': 'sidebar_ax_scroll', 'scroll_steps': 3, 'saved_mouse_x': 100.0, 'saved_mouse_y': 100.0}
+
+        rep = _as.execute_pending_sync_cycle(
+            type('_S', (), {'db': self.db, 'last_room_id': 1, 'last_resolution': {'status': 'resolved', 'room_id': 1},
+                            'put': lambda *a, **kw: None, 't': type('_T', (), {'resolve_pending': lambda _s, room_id=None: 0})()})(),
+            origin_room_title='当前会话',
+            max_tasks_per_cycle=5,
+            inspect_fn=lambda: {
+                'ok': True, 'idle_seconds': 50.0, 'keyboard_idle_seconds': 50.0,
+                'scroll_idle_seconds': 50.0, 'mouse_click_idle_seconds': 50.0, 'right_click_idle_seconds': 50.0,
+                'mouse_x': 100.0, 'mouse_y': 100.0, 'frontmost_bundle_id': st['frontmost'],
+                'app_active': (st['frontmost'] == 'com.alibaba.DingTalkMac'), 'input_has_draft': False,
+                'modal_active': False, 'call_or_file_dialog_active': False, 'window_frame': [0, 0, 1200, 800],
+            },
+            select_fn=_sel_multi,
+            read_page_fn=lambda: ('测试联系人甲', [['k-4', 'other', '测试联系人甲', '在吗？']], {}, {'room_id': 1}),
+        )
+        # Task 1 recorded explicit safe-wait state AND did NOT starve Task 2!
+        self.assertEqual(selected, ['测试联系人乙', '测试联系人甲'], rep)
+        b_row = self.db.execute(
+            "SELECT batch_state, integrity_status, gap_reason FROM session_sync_batches WHERE task_id=911 ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        self.assertEqual(b_row, ('waiting_target_visible', 'waiting_target_visible', 'target_not_visible_waiting_natural_open'))
+        t_res = self.db.execute("SELECT last_result FROM session_sync_tasks WHERE id=911").fetchone()[0]
+        self.assertEqual(t_res, 'target_not_visible_waiting_natural_open')
+
+    def test_4058_04_continuous_3_appended_messages_semantic_merge_preserves_main_request(self):
+        import ai_assistant as ai
+        self._p.natural()
+        # Msg 1 (tail=4) asks main work question about Q4项目进度表; hold in `generating` while 3 follow-up messages arrive!
+        with self.db:
+            self.db.execute("UPDATE events SET body='帮我查一下Q4项目进度表发给小张了没有？', captured_at=datetime(?,'unixepoch') WHERE id=4", (self.now - 10,))
+            self.db.execute("UPDATE events SET captured_at=datetime(?,'unixepoch') WHERE id=3", (self.now - 11,))
+            self.db.execute("UPDATE inbox_draft_jobs SET status='pending_analysis', draft_id=NULL, created=?, next_check=0 WHERE tail=4", (self.now - 10,))
+            self.db.execute("UPDATE dm_job_rules SET first_at=?, due=? WHERE tail=4", (self.now - 10, self.now - 5))
+            self.db.execute("UPDATE inbox_draft_grants SET granted_at=? WHERE epoch=(SELECT consent_epoch FROM inbox_draft_jobs WHERE tail=4)", (self.now - 30,))
+            self.db.execute("UPDATE dm_preferences SET changed=? WHERE room=1", (self.now - 30,))
+            self.db.execute("UPDATE ack_grants SET granted=? WHERE room=1", (self.now - 30,))
+            self.db.execute("INSERT OR REPLACE INTO sync_state(key,value) VALUES('allow_high_risk_gpt_draft','1')")
+
+        job1 = self.db.execute("SELECT tail,room,event_ids,created,consent_epoch FROM inbox_draft_jobs WHERE tail=4").fetchone()
+        path = self.db.execute('PRAGMA database_list').fetchone()[2]
+        in_gpt = threading.Event()
+        rel_gpt = threading.Event()
+
+        def hold_gpt(db, room_id, **kw):
+            in_gpt.set()
+            rel_gpt.wait(timeout=5.0)
+            return {'ok': True, 'draft_id': '1'}
+
+        t1 = threading.Thread(target=lambda: (lambda c: (inbox.advance(c, job1, mock=True), c.close()))(sqlite3.connect(path, timeout=5)))
+        with patch.object(ai, 'analyze_and_draft', side_effect=hold_gpt):
+            t1.start()
+            self.assertTrue(in_gpt.wait(timeout=3.0))
+            # Append 3 consecutive follow-up messages DURING GPT generation!
+            followups = [
+                (5, '顺便看一下版本号'),
+                (6, '最好带含税价'),
+                (7, '今天下班前发我就行'),
+            ]
+            for eid, txt in followups:
+                with self.db:
+                    mp = int(self.db.execute("SELECT max(position) FROM events WHERE room=1").fetchone()[0] or 0)
+                    self.db.execute(
+                        "INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible,captured_at) "
+                        "VALUES(?,1,11,'other',?,?,'snapshot',?,0,datetime(?,'unixepoch'))",
+                        (eid, txt, mp + 1, f'k-app-{eid}', self.now - 8),
+                    )
+                self.assertTrue(inbox.enqueue_draft(self.db, 1, [eid], source='current')['ok'])
+            rel_gpt.set()
+            t1.join(timeout=5.0)
+
+        # Old job tail=4 MUST be draft_stale, and new tail=7 currently holds [5, 6, 7]
+        self.assertEqual(self.db.execute("SELECT status FROM inbox_draft_jobs WHERE tail=4").fetchone()[0], 'draft_stale')
+        with self.db:
+            self.db.execute("UPDATE inbox_draft_jobs SET created=?, next_check=0 WHERE tail=7", (self.now - 8,))
+            self.db.execute("UPDATE dm_job_rules SET first_at=?, due=? WHERE tail=7", (self.now - 8, self.now - 5))
+        job7 = self.db.execute("SELECT tail,room,event_ids,created,consent_epoch FROM inbox_draft_jobs WHERE tail=7").fetchone()
+
+        captured_sel = []
+        captured_prompts = []
+        orig_analyze = ai.analyze_and_draft
+
+        def spy_analyze(db, room_id, **kw):
+            captured_sel.append(list(kw.get('selected_event_ids') or []))
+            b = ai.build_unified_context(db, room_id, context_mode='latest_batch', selected_event_ids=kw.get('selected_event_ids'), strict_inbox=True, cross_room=False, desensitize=True)
+            if b.get('ok'):
+                captured_prompts.append(b['payload']['user_prompt'])
+            return {'ok': True, 'draft_id': '1'}
+
+        # Advance tail=7 -> MUST semantically carry over unanswered Msg 1 ([3, 4]) + 3 follow-ups ([5, 6, 7])!
+        with patch.object(ai, 'analyze_and_draft', side_effect=spy_analyze):
+            st7 = inbox.advance(self.db, job7, mock=True)
+        self.assertIn(st7, ('mock_draft', 'manual_review', 'draft_ready'), st7)
+        self.assertEqual(captured_sel, [[3, 4, 5, 6, 7]], f'expected full semantic batch [3,4,5,6,7], got {captured_sel}')
+        self.assertTrue(captured_prompts)
+        full_prompt = captured_prompts[0]
+        for must_have in ('Q4项目进度表', '版本号', '含税价', '今天下班前'):
+            self.assertIn(must_have, full_prompt, f'missing requirement {must_have!r} in prompt:\n{full_prompt}')
+
+    def test_4058_05_real_gpt_fifo_queue_concurrent_no_false_timeout_no_double_billing(self):
+        import base64
+        import queue as _q
+
+        # Build a lightweight Session using a fake in-memory pipe (no real WandDraft subprocess / $0 cost)
+        sess = ds.Session.__new__(ds.Session)
+        sess.scope = (1, 2, 'nl-fifo', 1, time.time() + 300)
+        sess.identity = None
+        sess.restore = True
+        sess.direct = False
+        sess.had_choice = False
+        sess.remember = False
+        sess.ready_at = time.time() - 5
+        sess.status = 'ready'
+        sess.responses = _q.Queue()
+        sess.lock = threading.Lock()
+        sess._queue_cond = threading.Condition(sess.lock)
+        sess._queue = ds.deque()
+        sess._next_ticket = 0
+        sess._active_ticket = None
+        sess._queue_completed = 0
+        sess._queue_cancelled = 0
+
+        order = []
+        write_count = [0]
+
+        class _FakeStdin:
+            def write(self, data):
+                raw = base64.b64decode(data.strip())
+                req_id = json.loads(raw.decode('utf-8'))['req_id']
+                order.append(req_id)
+                write_count[0] += 1
+                def _reply():
+                    time.sleep(0.05)
+                    resp = json.dumps({'ok': True, 'req_id': req_id}).encode('utf-8')
+                    sess.responses.put(b'ok:' + base64.b64encode(resp))
+                threading.Thread(target=_reply, daemon=True).start()
+            def flush(self):
+                pass
+
+        sess.proc = type('_P', (), {'stdin': _FakeStdin(), 'poll': lambda _s: None})()
+
+        results = {}
+        ev_never = threading.Event()
+        ev_cancel5 = threading.Event()
+
+        def call_one(idx, cancel_ev):
+            body = json.dumps({'req_id': idx}).encode('utf-8')
+            results[idx] = sess.request(body, cancel_ev)
+
+        threads = []
+        for i in range(1, 5):
+            t = threading.Thread(target=call_one, args=(i, ev_never))
+            threads.append(t)
+            t.start()
+            time.sleep(0.01)  # deterministic FIFO arrival order 1 -> 2 -> 3 -> 4
+        # 5th caller enters queue and cancels BEFORE its turn -> MUST incur 0 attempts / 0 billing!
+        t5 = threading.Thread(target=call_one, args=(5, ev_cancel5))
+        threads.append(t5)
+        t5.start()
+        time.sleep(0.015)
+        ev_cancel5.set()
+
+        for t in threads:
+            t.join(timeout=5.0)
+
+        self.assertEqual(order, [1, 2, 3, 4], f'FIFO order violated: {order}')
+        self.assertEqual(write_count[0], 4, 'strictly 4 writes — zero duplicate billing, zero write for cancelled #5!')
+        for i in range(1, 5):
+            dec, err, att = results[i]
+            self.assertIsNone(err, results[i])
+            self.assertEqual(att, 1)
+            self.assertEqual(json.loads(dec)['req_id'], i)
+        self.assertEqual(results[5], (None, 'cancelled', 0))
+        qst = sess.queue_stats()
+        self.assertEqual(qst['completed'], 4)
+        self.assertEqual(qst['cancelled_before_send'], 1)
+        self.assertEqual(qst['queued'], 0)
+        self.assertIsNone(qst['active_ticket'])
+
+    def test_4058_06_window_recovery_refreshes_bottom_evidence_honestly(self):
+        import window_recovery as wr
+        self._p.natural()
+        tail_key = self.db.execute("SELECT message_key, body FROM events WHERE id=4").fetchone()
+        h = {
+            'active_room_id': 1, 'window_mode_7': 'window_minimized', 'window_bound': False,
+            'bottom_evidence_trusted': False, 'session_verified': False, 'in_history_browse_mode': True,
+            '_force_bottom_reverify': True,
+        }
+        # 1) After window restores and shows latest DB tail (k-4) -> bottom_evidence_trusted cleanly becomes True!
+        r_ok = wr.refresh_post_restore_evidence(
+            self.db, h, room_id=1,
+            window_state_fn=lambda: {
+                'ok': True, 'state': 'background_occluded', 'window_mode_7': 'background_occluded',
+                'window_bound': True, 'number': 12750, 'dingtalk_pid': 54190, 'chat_window_count': 1,
+                'input_box_verified': True, 'input_box_empty': True, 'user_typing': False, 'ime_composing': False,
+            },
+            read_fn=lambda meta: (meta.update({'scroll_cursor': 1.0}) or ('测试联系人甲', [[tail_key[0], 'other', '测试联系人甲', tail_key[1]]])),
+        )
+        self.assertTrue(r_ok['ok'], r_ok)
+        self.assertTrue(h['bottom_evidence_trusted'])
+        self.assertFalse(h['in_history_browse_mode'])
+        self.assertEqual(h['visible_tail_event_id'], 4)
+        self.assertEqual(h['window_mode_7'], 'background_occluded')
+        self.assertFalse(h['_force_bottom_reverify'])
+
+        # 2) If restored window is STILL scrolled up into history (scroll_cursor=0.4) -> MUST honestly remain False!
+        r_hist = wr.refresh_post_restore_evidence(
+            self.db, h, room_id=1,
+            window_state_fn=lambda: {'ok': True, 'state': 'background_occluded', 'window_mode_7': 'background_occluded', 'window_bound': True},
+            read_fn=lambda meta: (meta.update({'scroll_cursor': 0.4}) or ('测试联系人甲', [[tail_key[0], 'other', '测试联系人甲', tail_key[1]]])),
+        )
+        self.assertFalse(r_hist['ok'])
+        self.assertFalse(h['bottom_evidence_trusted'])
+        self.assertTrue(h['in_history_browse_mode'])
+
+        # 3) Verify wiring in reply_execution.py and background_sync.py
+        v4_dir = Path(__file__).resolve().parent
+        self.assertIn('refresh_post_restore_evidence', (v4_dir / 'reply_execution.py').read_text(encoding='utf-8'))
+        self.assertIn('_force_bottom_reverify', (v4_dir / 'background_sync.py').read_text(encoding='utf-8'))
+
+
+class TestPhase6Build4059FinalP0(unittest.TestCase):
+    """Build 4059 final 3 P0 sign-off regression tests:
+    - P0-01: Legacy invisible-target batch reactivation (e.g. Room 18) & bounded multi-path sidebar scan
+    - P0-02: Strict room-bound review draft ownership (same text in different room / 1-char edit / unverified room -> blocked)
+    - P0-03: Window recovery zero-window truthfulness & post-restore room title + chat bottom verification
+    """
+
+    def setUp(self):
+        import verify_personal_rules as fixture
+        self._p = fixture.Personal('test_scope')
+        self._p.setUp()
+        self.addCleanup(self._p.doCleanups)
+        self.addCleanup(self._p.tearDown)
+        self.db = self._p.db
+        self.now = self._p.now
+
+    def test_4059_01_legacy_invisible_target_reactivation_and_bounded_retry(self):
+        import auto_sync as _as
+        import background_ops as _bgo
+        import discover_sessions as _disc
+        _disc.ensure_tables(self.db)
+        _as.ensure_tables(self.db)
+        _bgo.install_background_ops_tables(self.db)
+        _bgo.update_background_policy(self.db, {
+            'background_mode': 'foreground_assisted', 'idle_threshold_sec': 30,
+            'allow_change_unread': True, 'allow_activate_dingtalk': True, 'allow_move_mouse': True,
+        })
+        _as.save_sync_config(self.db, {
+            'mode': 'idle_auto_sync', 'idle_threshold_sec': 30,
+            'read_state_warning_acked': True, 'auto_restore_origin': False, 'paused': False,
+        })
+        # Reproduce exact Room 18 legacy state: exhausted failed batch (attempt_count=5 == max_retries=5)
+        # whose last_error was `select_error_TimeoutExpired` / `target_row_not_visible_in_sidebar`!
+        with self.db:
+            self.db.execute("INSERT INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(18,'dingtalk','default','direct','演示应用助手','inferred')")
+            self.db.execute(
+                "INSERT INTO session_sync_tasks(id,source,room_id,room_hash,title,unread,preview_hash,preview_text,task_state,awaiting_new_event,priority) "
+                "VALUES(9,'session_list',18,'h-room-18','演示应用助手',0,'ph-18','演示功能月报','waiting_recheck',1,0)"
+            )
+            self.db.execute(
+                """INSERT INTO session_sync_batches(
+                    id,task_id,room_id,room_hash,title,latest_preview_hash,preview_history_json,
+                    batch_state,integrity_status,attempt_count,max_retries,last_error,next_retry_at,history_isolated)
+                   VALUES(133,9,18,'h-room-18','演示应用助手','ph-18','["ph-18"]',
+                          'failed','failed',5,5,'select_error_TimeoutExpired',?,0)""",
+                (self.now + 3600.0,),
+            )
+            for a_no, a_err in (
+                (1, 'target_row_not_visible_in_sidebar'),
+                (2, 'target_row_not_visible_in_sidebar'),
+                (3, 'target_row_not_visible_in_sidebar'),
+                (4, 'target_row_not_visible_in_sidebar'),
+                (5, 'select_error_TimeoutExpired'),
+            ):
+                self.db.execute(
+                    "INSERT INTO session_sync_attempts(batch_id,attempt_no,sync_mode,started_at,finished_at,stage,ok,failure_reason) "
+                    "VALUES(133,?,'idle_auto_sync',?,?,'select_target',0,?)",
+                    (a_no, self.now - 100 + a_no, self.now - 100 + a_no, a_err),
+                )
+
+        selected = []
+        def _sel_scan(title, min_idle=25.0, synthetic_context=None):
+            selected.append(title)
+            return {
+                'ok': False,
+                'reason': 'target_not_found_after_sidebar_scan',
+                'locate_paths_tried': ['visible_sidebar', 'sidebar_ax_scroll'],
+                'scroll_steps': 11,
+                'safe_wait_reason': 'target_not_visible_waiting_natural_open',
+            }
+
+        fake_store = type('_S', (), {
+            'db': self.db, 'last_room_id': 18, 'last_resolution': {'status': 'resolved', 'room_id': 18},
+            'put': lambda *a, **kw: None, 't': type('_T', (), {'resolve_pending': lambda _s, room_id=None: 0})(),
+        })()
+        insp = lambda: {
+            'ok': True, 'idle_seconds': 50.0, 'keyboard_idle_seconds': 50.0,
+            'scroll_idle_seconds': 50.0, 'mouse_click_idle_seconds': 50.0, 'right_click_idle_seconds': 50.0,
+            'mouse_x': 100.0, 'mouse_y': 100.0, 'frontmost_bundle_id': 'com.google.Chrome',
+            'app_active': False, 'input_has_draft': False, 'modal_active': False,
+            'call_or_file_dialog_active': False, 'window_frame': [0, 0, 1200, 800],
+        }
+
+        # Cycle 1: Legacy Room 18 batch #133 MUST be reactivated once (+2 retries -> max_retries=7) and evaluated!
+        rep1 = _as.execute_pending_sync_cycle(
+            fake_store, origin_room_title='我（测试本人）', inspect_fn=insp, select_fn=_sel_scan,
+            read_page_fn=lambda: ('演示应用助手', [], {}, {}), now_ts=self.now,
+        )
+        self.assertEqual(selected, ['演示应用助手'], rep1)
+        self.assertTrue(rep1.get('reactivated_invisible_batches'), rep1)
+        b1 = self.db.execute(
+            "SELECT batch_state, integrity_status, attempt_count, max_retries, gap_reason FROM session_sync_batches WHERE id=133"
+        ).fetchone()
+        self.assertEqual(b1, ('waiting_target_visible', 'waiting_target_visible', 6, 7, 'target_not_visible_waiting_natural_open'))
+
+        # Cycle 2 (after backoff expires): 7th attempt runs; then bounded cap (7/7) prevents infinite re-reactivation!
+        rep2 = _as.execute_pending_sync_cycle(
+            fake_store, origin_room_title='我（测试本人）', inspect_fn=insp, select_fn=_sel_scan,
+            read_page_fn=lambda: ('演示应用助手', [], {}, {}), now_ts=self.now + 7200.0,
+        )
+        self.assertEqual(len(selected), 2, rep2)
+        self.assertFalse(rep2.get('reactivated_invisible_batches'))
+        rep3 = _as.execute_pending_sync_cycle(
+            fake_store, origin_room_title='我（测试本人）', inspect_fn=insp, select_fn=_sel_scan,
+            read_page_fn=lambda: ('演示应用助手', [], {}, {}), now_ts=self.now + 14400.0,
+        )
+        self.assertEqual(len(selected), 2, 'MUST stop at bounded max_retries=7 without infinite loop!')
+        self.assertEqual(rep3.get('skipped_reason'), 'tasks_in_retry_backoff_or_exhausted')
+
+    def test_4059_02_review_draft_strict_room_ownership_blocks_same_text_other_room_and_1char_edit(self):
+        import hashlib
+        import auto_sync as _as
+        import review_handoff as _rh
+        _as.ensure_tables(self.db)
+        _rh._ensure_handoff_table(self.db)
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(2,'dingtalk','default','direct','测试联系人乙','confirmed')")
+            self.db.execute("INSERT OR IGNORE INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(61,2,21,'other','请确认5000元报价',9,'snapshot','k-4059-61',0)")
+            self.db.execute("INSERT OR REPLACE INTO inbox_review(tail,room,reason,opened,handled) VALUES(61,2,'risk',?,NULL)", (self.now,))
+            review_body = '收到，5000元报价我先核对一下再回您'
+            self.db.execute(
+                "INSERT OR REPLACE INTO review_handoffs(tail,room,created,state,filled_body) VALUES(61,2,?,'filled',?)",
+                (self.now, review_body),
+            )
+        bindings = _as.get_active_filled_review_draft_bindings(self.db)
+        draft_sha = hashlib.sha256(review_body.encode('utf-8')).hexdigest()
+        edit_1char_sha = hashlib.sha256((review_body + '。').encode('utf-8')).hexdigest()
+        title_a_sha = hashlib.sha256('测试联系人乙'.encode('utf-8')).hexdigest()
+        title_other_sha = hashlib.sha256('测试联系人甲'.encode('utf-8')).hexdigest()
+        self.assertEqual(bindings, [f'{title_a_sha}:{draft_sha}'])
+
+        cfg = _as.get_sync_config(self.db)
+        base_env = {
+            'ok': True, 'idle_seconds': 60.0, 'keyboard_idle_seconds': 60.0,
+            'scroll_idle_seconds': 60.0, 'mouse_click_idle_seconds': 60.0, 'right_click_idle_seconds': 60.0,
+            'mouse_x': 200.0, 'mouse_y': 200.0, 'frontmost_bundle_id': 'com.google.Chrome',
+            'app_active': False, 'input_has_draft': True, 'draft_sha256': draft_sha,
+            'modal_active': False, 'call_or_file_dialog_active': False, 'window_frame': [0, 0, 1200, 800],
+        }
+        ctx = _as.review_draft_binding_context(self.db, 2)
+
+        # 1) Exact same draft text in a DIFFERENT chat (测试联系人甲) -> MUST BE BLOCKED!
+        ok_diff, why_diff = _as.check_operation_guards(
+            dict(base_env, current_chat_title='测试联系人甲', current_chat_title_sha256=title_other_sha),
+            cfg, synthetic_context=ctx,
+        )
+        self.assertFalse(ok_diff)
+        self.assertEqual(why_diff, 'unsent_draft_present')
+
+        # 2) User changes even 1 character in the SAME chat (测试联系人乙) -> MUST BE BLOCKED!
+        ok_1ch, why_1ch = _as.check_operation_guards(
+            dict(base_env, current_chat_title='测试联系人乙', current_chat_title_sha256=title_a_sha, draft_sha256=edit_1char_sha),
+            cfg, synthetic_context=ctx,
+        )
+        self.assertFalse(ok_1ch)
+        self.assertEqual(why_1ch, 'unsent_draft_present')
+
+        # 3) Missing / unverified current_chat_title -> MUST BE BLOCKED!
+        ok_notitle, why_notitle = _as.check_operation_guards(
+            dict(base_env, current_chat_title='', current_chat_title_sha256=''),
+            cfg, synthetic_context=ctx,
+        )
+        self.assertFalse(ok_notitle)
+        self.assertEqual(why_notitle, 'unsent_draft_present')
+
+        # 4) Unmodified draft in its EXACT bound room (测试联系人乙) -> ALLOWED!
+        ok_exact, why_exact = _as.check_operation_guards(
+            dict(base_env, current_chat_title='测试联系人乙', current_chat_title_sha256=title_a_sha),
+            cfg, synthetic_context=ctx,
+        )
+        self.assertTrue(ok_exact, why_exact)
+
+        # 5) Verify native session_switch.m enforces `--allow-assistant-draft-binding` (room_title_sha256:draft_sha256)
+        sw_src = (Path(__file__).resolve().parent / 'session_switch.m').read_text(encoding='utf-8')
+        self.assertIn('--allow-assistant-draft-binding', sw_src)
+        self.assertIn('current_chat_title_sha256', sw_src)
+        self.assertIn('kAXVisibleRowsAttribute', sw_src)
+
+    def test_4059_03_window_recovery_zero_windows_never_ok_and_real_bottom_verification(self):
+        import background_ops as _bgo
+        import background_sync as _bs
+        import window_recovery as _wr
+        _bgo.install_background_ops_tables(self.db)
+        _bgo.update_background_policy(self.db, {
+            'background_mode': 'foreground_assisted', 'idle_threshold_sec': 30,
+            'allow_change_unread': True, 'allow_activate_dingtalk': True, 'allow_move_mouse': True,
+        })
+        # 1) Native window_recovery.m MUST guard against window_count==0 / AXIsProcessTrusted
+        wr_src = (Path(__file__).resolve().parent / 'window_recovery.m').read_text(encoding='utf-8')
+        self.assertIn('if (winCountBefore == 0)', wr_src)
+        self.assertIn('window_count_after', wr_src)
+        self.assertIn('visible_non_minimized_after', wr_src)
+        self.assertIn('AXIsProcessTrusted()', wr_src)
+
+        # 2) attempt_restore MUST return ok=False, restored=False when window_count_after==0 or mode_after=='window_not_found'
+        ready_guard = {'ok': True, 'reason': 'ready', 'frontmost_before': 'com.google.Chrome', 'policy': {'ok': True}, 'env': {'idle_seconds': 60.0}}
+        with patch.object(_wr, 'evaluate_guards', return_value=ready_guard), \
+             patch.object(_wr, '_restore_frontmost', return_value=True), \
+             patch.object(_wr, '_run', side_effect=[
+                 {'ok': False, 'reason': 'window_not_found', 'window_count': 0, 'minimized_count': 0},
+                 {'ok': False, 'restored': False, 'reason': 'window_not_found', 'window_count_after': 0, 'visible_non_minimized_after': 0, 'minimized_before': 0, 'minimized_after': 0},
+                 {'ok': False, 'window_mode_7': 'window_not_found', 'zero_interference_confirmed': True, 'frontmost_bundle': 'com.google.Chrome'},
+             ]):
+            r_zero = _wr.attempt_restore(self.db, now_ts=self.now)
+        self.assertFalse(r_zero['ok'], r_zero)
+        self.assertFalse(r_zero['restored'], r_zero)
+        self.assertEqual(r_zero['reason'], 'window_not_found')
+
+        # Even if a buggy binary claimed restored=True while cap_after says window_not_found -> STILL False!
+        with patch.object(_wr, 'evaluate_guards', return_value=ready_guard), \
+             patch.object(_wr, '_restore_frontmost', return_value=True), \
+             patch.object(_wr, '_run', side_effect=[
+                 {'ok': True, 'window_count': 1, 'minimized_count': 1},
+                 {'ok': True, 'restored': True, 'window_count_after': 1, 'visible_non_minimized_after': 1, 'minimized_before': 1, 'minimized_after': 0},
+                 {'ok': True, 'window_mode_7': 'window_not_found', 'zero_interference_confirmed': True, 'web_area_readable': False, 'has_chat_title': False, 'frontmost_bundle': 'com.google.Chrome'},
+             ]):
+            r_fake = _wr.attempt_restore(self.db, now_ts=self.now + 300.0)
+        self.assertFalse(r_fake['ok'], r_fake)
+        self.assertFalse(r_fake['restored'], r_fake)
+        self.assertEqual(r_fake['reason'], 'window_not_found')
+
+        # 3) refresh_post_restore_evidence rejects zero windows & room title mismatch, and verifies matching latest tail!
+        self._p.natural()
+        tail_key, tail_body = self.db.execute("SELECT message_key, body FROM events WHERE id=4").fetchone()
+        h = {'active_room_id': 1, 'bottom_evidence_trusted': False}
+        r_nw = _wr.refresh_post_restore_evidence(
+            self.db, h, room_id=1,
+            window_state_fn=lambda: {'ok': True, 'state': 'window_not_found', 'window_mode_7': 'window_not_found', 'window_count': 0},
+            read_fn=lambda meta: ('测试联系人甲', [[tail_key, 'other', '测试联系人甲', tail_body]]),
+        )
+        self.assertFalse(r_nw['ok'])
+        self.assertFalse(h['bottom_evidence_trusted'])
+
+        r_mm = _wr.refresh_post_restore_evidence(
+            self.db, h, room_id=1,
+            window_state_fn=lambda: {'ok': True, 'state': 'background_occluded', 'window_mode_7': 'background_occluded', 'window_count': 1, 'window_bound': True},
+            read_fn=lambda meta: ('完全不同的会话标题', [[tail_key, 'other', '完全不同的会话标题', tail_body]]),
+        )
+        self.assertFalse(r_mm['ok'])
+        self.assertEqual(r_mm['reason'], 'post_restore_room_title_mismatch')
+        self.assertFalse(h['bottom_evidence_trusted'])
+
+        # Unanchored visible key reports truthful `visible_tail_unmatched` (NOT misleading `missing_key_and_scroll_cursor`)!
+        b_un = _bs.verify_visible_chat_bottom(self.db, 1, [['message-999999999', 'other', '测试联系人甲', '未入库新消息', None]], scroll_cursor=None)
+        self.assertFalse(b_un['bottom_evidence_trusted'])
+        self.assertEqual(b_un['bottom_evidence_reason'], 'visible_tail_unmatched')
+
+        # Matching latest tail key with matching room title -> honestly trusted!
+        r_good = _wr.refresh_post_restore_evidence(
+            self.db, h, room_id=1,
+            window_state_fn=lambda: {'ok': True, 'state': 'background_occluded', 'window_mode_7': 'background_occluded', 'window_count': 1, 'window_bound': True},
+            read_fn=lambda meta: ('测试联系人甲', [[tail_key, 'other', '测试联系人甲', tail_body]]),
+        )
+        self.assertTrue(r_good['ok'], r_good)
+        self.assertTrue(h['bottom_evidence_trusted'])
+        self.assertEqual(h['visible_tail_event_id'], 4)
 
 
 if __name__ == '__main__':

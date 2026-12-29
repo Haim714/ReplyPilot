@@ -48,7 +48,13 @@ def _prior(db, scope, h):
         WHERE r.room_id=? AND r.person_id=? AND r.context_version=? AND r.reply_kind='scoped_ack'
           AND r.is_simulated=0 AND r.needs_manual_check=0 AND r.anomaly=0 AND r.submitted_at_ts IS NOT NULL
           AND r.final_status IN ('CONFIRMED_LOCAL','DELIVERED') AND k.outcome IN ('CONFIRMED_LOCAL','DELIVERED')
-          AND r.platform_message_key=e.message_key AND e.id=? AND e.position=t.position+1
+          AND (
+            (r.platform_message_key!='' AND r.platform_message_key=e.message_key)
+            OR (r.platform_message_key='' AND e.message_key=printf('local-ax:%d:%d',e.room,e.id)
+                AND e.source='snapshot' AND t.source='snapshot'
+                AND NOT EXISTS(SELECT 1 FROM real_send_receipts o WHERE o.id!=r.id AND o.is_simulated=0 AND o.self_event_id=e.id))
+          )
+          AND e.id=? AND e.position=t.position+1
           AND t.direction='other' AND t.author=? AND t.id>? AND a.event_id=t.id AND l.snapshot_id=?
           AND a.row_index<l.row_index LIMIT 1''',(rid,person,grant,row[3],pin[1],pin[6],row[0])).fetchone()
     if relay and scoped_reply.adapters.message_text_hash(relay[2])==relay[3]:

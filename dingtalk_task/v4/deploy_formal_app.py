@@ -132,8 +132,19 @@ def collect_version_details(health=None, *, app_bundle=None, runtime_file=None):
             wb_matches_disk = False
     worker_matches_disk = bool(worker_build and disk_build and worker_build == disk_build)
     code_matches_disk = bool(code_build and disk_build and code_build == disk_build)
-    needs_restart = bool((wb['running'] and not wb_matches_disk) or not worker_matches_disk)
-    all_consistent = bool(code_matches_disk and worker_matches_disk and (not wb['running'] or wb_matches_disk))
+    # P1-04 (4062): the RUNNING worker must have loaded the CURRENT Python logic (not just any
+    # process reporting the same unchanged CODE_BUILD_VERSION 4059).
+    cur_logic = str(getattr(bv, 'LOGIC_BUILD_VERSION', '') or '')
+    cur_fp = bv.source_fingerprint() if hasattr(bv, 'source_fingerprint') else ''
+    worker_logic = str(h.get('logic_build_version') or '')
+    worker_fp = str(h.get('loaded_source_fingerprint') or '')
+    worker_running = bool(h.get('pid'))
+    worker_logic_matches_source = (bool(worker_logic and worker_logic == cur_logic and worker_fp and worker_fp == cur_fp)
+                                   if worker_running else False)
+    needs_restart = bool((wb['running'] and not wb_matches_disk) or not worker_matches_disk
+                         or (worker_running and not worker_logic_matches_source))
+    all_consistent = bool(code_matches_disk and worker_matches_disk and worker_logic_matches_source
+                          and (not wb['running'] or wb_matches_disk))
 
     wb_disp = wb['running_build'] if wb['running'] else '未打开桌面窗'
     if needs_restart:
@@ -141,6 +152,8 @@ def collect_version_details(health=None, *, app_bundle=None, runtime_file=None):
     else:
         summary_zh = f"v{disk['product_version']} · 工作台 {wb_disp} · 后台 {worker_build or '未知'} · 磁盘 {disk_build or '未知'}（{disk['disk_build_time'] or '-'}）"
 
+    if not needs_restart and cur_logic:
+        summary_zh += f" · 逻辑 {cur_logic}/{cur_fp}"
     return {
         'ok': True,
         'product_version': disk['product_version'],
@@ -159,6 +172,11 @@ def collect_version_details(health=None, *, app_bundle=None, runtime_file=None):
         'host_pid': h.get('host_pid'),
         'worker_running_build': worker_build,
         'worker_matches_disk': worker_matches_disk,
+        'logic_build_version': cur_logic,
+        'source_fingerprint': cur_fp,
+        'worker_loaded_logic_build': worker_logic,
+        'worker_loaded_source_fingerprint': worker_fp,
+        'worker_logic_matches_source': worker_logic_matches_source,
         'needs_restart': needs_restart,
         'all_consistent': all_consistent,
         'summary_zh': summary_zh,

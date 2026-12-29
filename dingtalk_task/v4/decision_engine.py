@@ -1139,6 +1139,8 @@ def classify_message_batch(db, room_id, events_list, *, room_kind='unknown', per
         if dm.get(db,room_id):
             if dm.intent(bodies) in ('hello','ping','detail'):
                 _add_t('general_inquiry')
+            elif len(bodies)==1 and re.fullmatch(r'(?:你|您)?(?:在)?(?:干嘛|干啥|做什么|忙啥|忙什么)(?:呢|呀|啊)?[?？!！。]*', merged.strip()):
+                _add_t('general_inquiry')
             elif len(merged) <= 24 and re.search(r'(?:晚上好|中午好|早上好|早安|午安|睡了没|睡了吗|睡了嘛|吃了没|吃了吗|在吗|在嘛|忙吗|忙不忙)', merged):
                 _add_t('general_inquiry')
     if room_kind=='group' and not is_bot and db is not None:

@@ -612,7 +612,7 @@ def record_incoming_batch(db, task_id, room_id, room_hash, title, unread, previe
         "coalesce(integrity_status,'waiting_evidence'), coalesce(is_initial_sync,0), initial_lower_event_id "
         "FROM session_sync_batches "
         "WHERE (room_hash=? OR (? IS NOT NULL AND room_id=?)) AND superseded_by_batch_id IS NULL AND coalesce(history_isolated,0)=0 "
-        "AND batch_state IN ('open','syncing','partial_gap','identity_unconfirmed','failed') "
+        "AND batch_state IN ('open','syncing','partial_gap','identity_unconfirmed','failed','waiting_target_visible') "
         "ORDER BY id DESC LIMIT 1",
         (room_hash, room_id, room_id),
     ).fetchone()
@@ -732,7 +732,7 @@ def record_incoming_batch(db, task_id, room_id, room_hash, title, unread, previe
             uhist = uhist[-50:]
 
     new_first_unr = first_unr if first_unr > 0 else unr
-    reopen = bool(changed and bstate == 'failed')
+    reopen = bool(changed and bstate in ('failed', 'waiting_target_visible'))
     new_bstate = 'open' if reopen else bstate
     new_ist = 'waiting_evidence' if reopen else None
     new_max_ret = max(int(max_ret or DEFAULT_MAX_RETRIES), int(att_cnt or 0) + DEFAULT_MAX_RETRIES) if reopen else int(max_ret or DEFAULT_MAX_RETRIES)
@@ -1898,8 +1898,7 @@ def evaluate_batch_integrity(db, batch_id, room_id=None, tail_preview_matched=Fa
         evidence_obj['badge_carry']=badge_proof
     if existing_tail_proof:
         evidence_obj['existing_tail_proof']=existing_tail_proof
-    db.execute(
-        """UPDATE session_sync_batches SET
+    _upd_sql = """UPDATE session_sync_batches SET
             room_id=?, baseline_position=coalesce(?, baseline_position),
             peak_unread_count=MAX(coalesce(peak_unread_count,0), ?),
             expected_incoming_count=MAX(coalesce(expected_incoming_count,0), ?),
@@ -1914,18 +1913,22 @@ def evaluate_batch_integrity(db, batch_id, room_id=None, tail_preview_matched=Fa
             next_retry_at=CASE WHEN ?='complete_verified' THEN NULL ELSE next_retry_at END,
             updated_at=CURRENT_TIMESTAMP,
             completed_at=CASE WHEN ?='complete_verified' THEN CURRENT_TIMESTAMP ELSE NULL END
-           WHERE id=?""",
-        (
-            rid, cur_base_pos,
-            max(int(peak_unr or 0), int(first_unr or 0), int(latest_unr or 0)),
-            expected_unr, verified_inc, json.dumps(evidence_obj, ensure_ascii=False),
-            fetched_other, fetched_self, fetched_total, history_backfill_count,
-            1 if tail_preview_matched else 0, 1 if baseline_bridge else 0,
-            1 if has_gap else 0, 1 if need_scroll_up else 0,
-            gap_reason, next_state, integrity_status, sync_mode_used,
-            integrity_status, integrity_status, integrity_status, bid,
-        ),
+           WHERE id=?"""
+    _upd_params = (
+        rid, cur_base_pos,
+        max(int(peak_unr or 0), int(first_unr or 0), int(latest_unr or 0)),
+        expected_unr, verified_inc, json.dumps(evidence_obj, ensure_ascii=False),
+        fetched_other, fetched_self, fetched_total, history_backfill_count,
+        1 if tail_preview_matched else 0, 1 if baseline_bridge else 0,
+        1 if has_gap else 0, 1 if need_scroll_up else 0,
+        gap_reason, next_state, integrity_status, sync_mode_used,
+        integrity_status, integrity_status, integrity_status, bid,
     )
+    if db.in_transaction:
+        db.execute(_upd_sql, _upd_params)
+    else:
+        with db:
+            db.execute(_upd_sql, _upd_params)
     return {
         'ok': (integrity_status == 'complete_verified'),
         'batch_id': bid,
@@ -2489,6 +2492,185 @@ def default_inspect_env():
         return {'ok': False, 'reason': f'inspect_error_{type(e).__name__}'}
 
 
+def get_active_filled_review_draft_hashes(db):
+    """Build 4058 P0-02: Return SHA-256 hex digests of trimmed `review_handoffs.filled_body` for
+    currently open (unhandled) assistant-filled human review drafts. Passed cryptographically
+    (zero plaintext on CLI!) so switching to Contact B preserves Contact A's review draft while
+    still strictly blocking on ANY user-typed or user-edited draft."""
+    if db is None:
+        return []
+    import hashlib
+    try:
+        if not (db.execute("SELECT 1 FROM sqlite_master WHERE name='review_handoffs'").fetchone()
+                and db.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_review'").fetchone()):
+            return []
+        cols = {r[1] for r in db.execute("PRAGMA table_info(review_handoffs)").fetchall()}
+        if 'filled_body' not in cols:
+            return []
+        rows = db.execute(
+            """SELECT r.filled_body FROM review_handoffs r
+               JOIN inbox_review v ON v.tail=r.tail AND v.room=r.room
+               WHERE v.handled IS NULL AND r.state='filled' AND coalesce(r.filled_body,'')!=''"""
+        ).fetchall()
+        hashes = []
+        seen = set()
+        for (body,) in rows:
+            trimmed = str(body or '').strip()
+            if not trimmed:
+                continue
+            h = hashlib.sha256(trimmed.encode('utf-8')).hexdigest()
+            if h not in seen:
+                seen.add(h)
+                hashes.append(h)
+        return hashes
+    except sqlite3.Error:
+        return []
+
+
+def get_active_filled_review_draft_binding_owners(db):
+    """P0-03 (逻辑增量 4062): Return {pair: sorted([room_id,...])} for every currently open
+    assistant-filled human-review draft, where pair = `<sha256(room_title)>:<sha256(filled_body)>`."""
+    if db is None:
+        return {}
+    import hashlib
+    try:
+        if not (db.execute("SELECT 1 FROM sqlite_master WHERE name='review_handoffs'").fetchone()
+                and db.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_review'").fetchone()
+                and db.execute("SELECT 1 FROM sqlite_master WHERE name='conversations'").fetchone()):
+            return {}
+        cols = {r[1] for r in db.execute("PRAGMA table_info(review_handoffs)").fetchall()}
+        if 'filled_body' not in cols:
+            return {}
+        rows = db.execute(
+            """SELECT r.room, c.title, r.filled_body FROM review_handoffs r
+               JOIN inbox_review v ON v.tail=r.tail AND v.room=r.room
+               JOIN conversations c ON c.id=r.room
+               WHERE v.handled IS NULL AND r.state='filled'
+                 AND coalesce(r.filled_body,'')!='' AND coalesce(c.title,'')!=''"""
+        ).fetchall()
+        owners = {}
+        for (room_id, title, body) in rows:
+            t_trim = str(title or '').strip()
+            b_trim = str(body or '').strip()
+            if not t_trim or not b_trim:
+                continue
+            th = hashlib.sha256(t_trim.encode('utf-8')).hexdigest()
+            bh = hashlib.sha256(b_trim.encode('utf-8')).hexdigest()
+            pair = f'{th}:{bh}'
+            owners.setdefault(pair, set()).add(int(room_id))
+        return {k: sorted(v) for k, v in owners.items()}
+    except sqlite3.Error:
+        return {}
+
+
+def get_active_filled_review_draft_bindings(db, room_id=None):
+    """Build 4059 P0-02 / P0-03 (4062): Strict room-bound SHA-256 pairings `<sha256(room_title)>:<sha256(filled_body)>`.
+
+    - With `room_id`: ONLY drafts owned by that exact conversation room are returned.
+    - Without `room_id` (legacy callers/tests): pairs shared by multiple different rooms are
+      withheld (previous 4061 rule); production guard paths pass an explicit room context via
+      `review_draft_binding_context`.
+    Neither plaintext room titles nor draft bodies ever appear on CLI arguments."""
+    owners = get_active_filled_review_draft_binding_owners(db)
+    if room_id is not None:
+        try:
+            rid = int(room_id)
+        except (TypeError, ValueError):
+            return []
+        return [p for p, rooms in owners.items() if rid in rooms]
+    return [p for p, rooms in owners.items() if len(rooms) == 1]
+
+
+def review_draft_binding_context(db, current_room_id=None):
+    """P0-03 (4062): Build synthetic_context fields for draft-aware switching, bound to the
+    EXACT currently open verified room. Two same-name contacts therefore never share draft
+    ownership: only the room that actually owns an open filled review draft may switch away."""
+    owners = get_active_filled_review_draft_binding_owners(db)
+    if not owners:
+        return {}
+    ctx = {
+        'allowed_review_draft_bindings': list(owners.keys()),
+        'review_draft_binding_owners': owners,
+    }
+    if current_room_id is not None:
+        try:
+            ctx['current_room_id'] = int(current_room_id)
+        except (TypeError, ValueError):
+            ctx['current_room_id'] = None
+    return ctx
+
+
+def reactivate_legacy_invisible_target_batches(db, *, now_ts=None, capability_version='4059_sidebar_ax_scroll'):
+    """Build 4059 P0-01: Re-evaluate legacy exhausted/failed invisible-target batches (such as Room 18)
+    ONCE per multi-path sidebar locate capability upgrade without deleting any historical rows or attempts.
+    Each reactivated batch gets a bounded +2 retry allowance and transitions to `waiting_target_visible`
+    with immediate eligibility (`next_retry_at=now`), preventing permanent starvation AND infinite loops."""
+    ensure_tables(db)
+    ts = float(now_ts if now_ts is not None else time.time())
+    reactivated = []
+    try:
+        has_ss = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_state'").fetchone())
+        done_map = {}
+        if has_ss:
+            row_ss = db.execute("SELECT value FROM sync_state WHERE key='reactivated_invisible_batches'").fetchone()
+            if row_ss and row_ss[0]:
+                try:
+                    parsed = json.loads(row_ss[0])
+                    if isinstance(parsed, dict):
+                        done_map = parsed
+                except (ValueError, TypeError):
+                    done_map = {}
+        cands = db.execute(
+            """SELECT b.id, b.room_id, b.task_id, b.title, b.batch_state, b.attempt_count, b.max_retries,
+                      coalesce(b.last_error,''), coalesce(b.gap_reason,'')
+               FROM session_sync_batches b
+               JOIN session_sync_tasks t ON t.id=b.task_id
+               WHERE b.superseded_by_batch_id IS NULL
+                 AND coalesce(b.history_isolated,0)=0
+                 AND b.batch_state IN ('failed','waiting_target_visible')
+                 AND t.task_state IN ('waiting_recheck','awaiting_open')
+                 AND (t.unread > 0 OR coalesce(t.awaiting_new_event,0)=1)
+                 AND (
+                     coalesce(b.last_error,'') IN (
+                         'target_row_not_visible_in_sidebar',
+                         'target_not_found_after_sidebar_scan',
+                         'select_error_TimeoutExpired'
+                     )
+                     OR coalesce(b.gap_reason,'')='target_not_visible_waiting_natural_open'
+                 )"""
+        ).fetchall()
+        for bid, rid, tid, title, bstate, att_cnt, max_ret, lerr, greason in cands:
+            key = str(int(bid))
+            if done_map.get(key) == capability_version:
+                continue
+            new_max = max(int(max_ret or DEFAULT_MAX_RETRIES), int(att_cnt or 0) + 2)
+            with db:
+                db.execute(
+                    """UPDATE session_sync_batches
+                       SET batch_state='waiting_target_visible',
+                           integrity_status='waiting_target_visible',
+                           gap_reason='reactivated_for_multipath_sidebar_scan',
+                           max_retries=?,
+                           next_retry_at=?,
+                           updated_at=CURRENT_TIMESTAMP
+                       WHERE id=?""",
+                    (new_max, ts, int(bid)),
+                )
+                done_map[key] = capability_version
+                if has_ss:
+                    db.execute(
+                        "INSERT OR REPLACE INTO sync_state(key, value) VALUES('reactivated_invisible_batches', ?)",
+                        (json.dumps(done_map, ensure_ascii=False),),
+                    )
+            reactivated.append({
+                'batch_id': int(bid), 'room_id': rid, 'task_id': tid,
+                'title': title, 'prev_error': lerr or greason, 'new_max_retries': new_max,
+            })
+    except sqlite3.Error:
+        return []
+    return reactivated
+
+
 def default_select_title(title, min_idle=25.0, synthetic_context=None):
     if not SWITCH_BIN.is_file():
         return {'ok': False, 'reason': 'session_switch_binary_missing'}
@@ -2497,8 +2679,29 @@ def default_select_title(title, min_idle=25.0, synthetic_context=None):
         mx, my = synthetic_context['saved_mouse']
         min_kbd = max(1.0, float(synthetic_context.get('min_kbd_idle') or min_idle or 25.0))
         cmd.extend(['--after-synthetic', str(float(mx)), str(float(my)), str(min_kbd)])
+    if isinstance(synthetic_context, dict):
+        allow_bindings = [
+            str(b).strip().lower()
+            for b in (synthetic_context.get('allowed_review_draft_bindings') or [])
+            if ':' in str(b) and len(str(b).strip()) == 129
+        ]
+        _owners = synthetic_context.get('review_draft_binding_owners')
+        _cur_rid = synthetic_context.get('current_room_id')
+        # P1-02 (逻辑增量 4063): Remove legacy hash-only compatibility bypass — EVERY real window switch
+        # MUST supply verified `current_room_id` + `review_draft_binding_owners` before allowlisting any draft!
+        if isinstance(_owners, dict) and _cur_rid is not None:
+            try:
+                _cur = int(_cur_rid)
+            except (TypeError, ValueError):
+                _cur = None
+            allow_bindings = [b for b in allow_bindings
+                              if _cur is not None and _cur in [int(x) for x in (_owners.get(b) or [])]]
+        else:
+            allow_bindings = []
+        if allow_bindings:
+            cmd.extend(['--allow-assistant-draft-binding', ','.join(allow_bindings[:8])])
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=22)
         if p.stdout.strip():
             return json.loads(p.stdout.strip().splitlines()[-1])
         return {'ok': False, 'reason': f'select_exit_{p.returncode}'}
@@ -2584,7 +2787,41 @@ def check_operation_guards(env_state, cfg, synthetic_context=None, now_ts=None):
     if not env_state or not env_state.get('ok'):
         return False, (env_state or {}).get('reason') or 'env_inspect_failed'
     if env_state.get('input_has_draft'):
-        return False, 'unsent_draft_present'
+        # Build 4059 P0-02: Strict room-bound review draft ownership!
+        # Allow switching away ONLY when the composer holds OUR OWN verified unmodified
+        # assistant-filled human-review draft belonging to the EXACT currently open chat room
+        # (`sha256(current_chat_title):sha256(draft_text)`).
+        # - Same text in a DIFFERENT chat -> BLOCKED (`unsent_draft_present`).
+        # - User modifies even 1 character -> BLOCKED (`unsent_draft_present`).
+        # - Current chat title unverified/empty -> BLOCKED (`unsent_draft_present`).
+        allow_draft = False
+        if isinstance(synthetic_context, dict):
+            obs_draft_sha = str(env_state.get('draft_sha256') or '').strip().lower()
+            obs_title_sha = str(env_state.get('current_chat_title_sha256') or '').strip().lower()
+            if not obs_title_sha:
+                obs_title = str(env_state.get('current_chat_title') or '').strip()
+                if obs_title:
+                    import hashlib
+                    obs_title_sha = hashlib.sha256(obs_title.encode('utf-8')).hexdigest()
+            allowed_bindings = {
+                str(b).strip().lower()
+                for b in (synthetic_context.get('allowed_review_draft_bindings') or [])
+                if ':' in str(b) and len(str(b).strip()) == 129
+            }
+            if obs_title_sha and len(obs_title_sha) == 64 and obs_draft_sha and len(obs_draft_sha) == 64:
+                _pair = f'{obs_title_sha}:{obs_draft_sha}'
+                if _pair in allowed_bindings:
+                    _owners = synthetic_context.get('review_draft_binding_owners')
+                    _cur_rid = synthetic_context.get('current_room_id')
+                    # P1-02 (逻辑增量 4063): Remove ALL legacy compatibility fallbacks (hash-only and bare
+                    # `assistant_filled_review_draft`). Every window switch MUST prove verified room ownership!
+                    if isinstance(_owners, dict) and _cur_rid is not None:
+                        try:
+                            allow_draft = int(_cur_rid) in [int(x) for x in (_owners.get(_pair) or [])]
+                        except (TypeError, ValueError):
+                            allow_draft = False
+        if not allow_draft:
+            return False, 'unsent_draft_present'
     if env_state.get('modal_active') or env_state.get('call_or_file_dialog_active'):
         return False, 'modal_or_call_active'
     if env_state.get('frontmost_bundle_id') in ('com.apple.loginwindow', 'com.apple.ScreenSaver.Engine'):
@@ -2596,7 +2833,11 @@ def check_operation_guards(env_state, cfg, synthetic_context=None, now_ts=None):
     min_idle = max(1.0, float(cfg.get('idle_threshold_sec') or 25.0))
     now = float(now_ts if now_ts is not None else time.time())
 
-    if synthetic_context is not None:
+    is_after_synthetic = isinstance(synthetic_context, dict) and (
+        synthetic_context.get('saved_mouse') is not None
+        or synthetic_context.get('last_synthetic_click_at') is not None
+    )
+    if is_after_synthetic:
         min_kbd = max(1.0, float(synthetic_context.get('min_kbd_idle') or min_idle))
         # 1) Keyboard activity (program NEVER posts keyboard events!)
         if 'keyboard_idle_seconds' in env_state and env_state['keyboard_idle_seconds'] is not None:
@@ -2884,25 +3125,33 @@ def execute_pending_sync_cycle(
         report['skipped_reason'] = cfg.get('pause_reason') or 'paused_by_user'
         return report
 
+    # Build 4059 P0-01: Reactivate legacy exhausted invisible-target batches (e.g. Room 18) ONCE under
+    # multi-path sidebar locate capability so they get re-evaluated cleanly instead of staying dead forever.
+    reactivated_batches = reactivate_legacy_invisible_target_batches(db, now_ts=ts_now)
+    if reactivated_batches:
+        report['reactivated_invisible_batches'] = reactivated_batches
+
+    # Build 4057 #03: Scan ALL eligible pending sync tasks (no tiny max_tasks_per_cycle*3 LIMIT
+    # that starves valid later tasks when leading tasks are in backoff, exhausted, disabled, or origin!)
     raw_tasks = db.execute(
         """SELECT id, room_hash, room_id, title, unread, preview_hash, preview_text, task_state
            FROM session_sync_tasks
            WHERE task_state IN ('waiting_recheck', 'awaiting_open')
              AND (unread > 0 OR coalesce(awaiting_new_event, 0) = 1)
-           ORDER BY priority ASC, unread DESC, last_changed_at DESC
-           LIMIT ?""",
-        (int(max_tasks_per_cycle) * 3,),
+           ORDER BY priority ASC, unread DESC, last_changed_at DESC"""
     ).fetchall()
 
     tasks = []
     backoff_skipped = 0
     for t in raw_tasks:
+        if origin_room_title and str(t[3] or '') == str(origin_room_title):
+            continue
         rhash = t[1]
         brow = db.execute(
             "SELECT id, next_retry_at, attempt_count, max_retries, batch_state, coalesce(expected_incoming_count,0), coalesce(latest_unread_count,0) "
             "FROM session_sync_batches WHERE room_hash=? AND superseded_by_batch_id IS NULL "
             "AND coalesce(history_isolated,0)=0 "
-            "AND batch_state IN ('open','syncing','partial_gap','identity_unconfirmed','failed') "
+            "AND batch_state IN ('open','syncing','partial_gap','identity_unconfirmed','failed','waiting_target_visible') "
             "ORDER BY id DESC LIMIT 1",
             (rhash,),
         ).fetchone()
@@ -2914,7 +3163,7 @@ def execute_pending_sync_cycle(
             if next_at is not None and float(next_at) > ts_now:
                 backoff_skipped += 1
                 continue
-            if bstate == 'failed' and int(att_cnt or 0) >= int(max_ret or DEFAULT_MAX_RETRIES):
+            if bstate in ('failed', 'waiting_target_visible') and int(att_cnt or 0) >= int(max_ret or DEFAULT_MAX_RETRIES):
                 backoff_skipped += 1
                 continue
         tasks.append(t)
@@ -2934,8 +3183,16 @@ def execute_pending_sync_cycle(
             report['skipped_reason'] = 'single_flight_lock_busy'
             return report
 
+        if origin_room_id is None and origin_room_title:
+            _orow0 = db.execute(
+                "SELECT min(id) FROM conversations WHERE title=? HAVING count(*)=1",
+                (origin_room_title,),
+            ).fetchone()
+            origin_room_id = _orow0[0] if _orow0 else None
+        current_open_room_id = origin_room_id
         env0 = inspect()
-        safe0, guard_reason = check_operation_guards(env0, cfg, now_ts=ts_now)
+        init_ctx = review_draft_binding_context(db, current_open_room_id) or None
+        safe0, guard_reason = check_operation_guards(env0, cfg, synthetic_context=init_ctx, now_ts=ts_now)
         if not safe0:
             report['skipped_reason'] = guard_reason
             report['aborted_by_user'] = _is_user_activity_reason(guard_reason)
@@ -2960,13 +3217,23 @@ def execute_pending_sync_cycle(
         switched_away = False
         user_took_over = False
         stay_on_target_for_review = False
-        syn_ctx = None
+        syn_ctx = dict(init_ctx) if isinstance(init_ctx, dict) else None
         touched_attempts = []
 
         try:
             for tid, rhash, expected_rid, target_title, unread, phash, ptext, tstate in tasks:
                 cfg_now = get_sync_config(db)
                 env_now = inspect()
+                cur_draft_ctx = review_draft_binding_context(db, current_open_room_id)
+                if cur_draft_ctx:
+                    if syn_ctx is None:
+                        syn_ctx = dict(cur_draft_ctx)
+                    else:
+                        syn_ctx.update(cur_draft_ctx)
+                elif isinstance(syn_ctx, dict):
+                    syn_ctx.pop('allowed_review_draft_bindings', None)
+                    syn_ctx.pop('review_draft_binding_owners', None)
+                    syn_ctx.pop('current_room_id', None)
                 safe_now, why_now = check_operation_guards(env_now, cfg_now, synthetic_context=syn_ctx)
                 if not safe_now:
                     report['aborted_by_user'] = _is_user_activity_reason(why_now)
@@ -2996,26 +3263,43 @@ def execute_pending_sync_cycle(
                     if not sel_res or not sel_res.get('ok'):
                         fail_why = (sel_res or {}).get('reason') or 'select_failed'
                         is_user = _is_user_activity_reason(fail_why)
-                        st_fail = 'identity_unconfirmed' if 'ambiguous' in fail_why else 'failed'
-                        ist_fail = 'identity_unconfirmed' if 'ambiguous' in fail_why else 'failed'
+                        is_target_not_visible = fail_why in ('target_row_not_visible_in_sidebar', 'target_not_found_after_sidebar_scan')
+                        safe_wait = str((sel_res or {}).get('safe_wait_reason') or '')
+                        if is_target_not_visible:
+                            st_fail = 'waiting_target_visible'
+                            ist_fail = 'waiting_target_visible'
+                            fail_detail = safe_wait or fail_why
+                        elif 'ambiguous' in fail_why:
+                            st_fail = 'identity_unconfirmed'
+                            ist_fail = 'identity_unconfirmed'
+                            fail_detail = fail_why
+                        else:
+                            st_fail = 'failed'
+                            ist_fail = 'failed'
+                            fail_detail = fail_why
                         retry_at = ts_now + _next_retry_delay(att_no)
                         with db:
                             if bid:
                                 db.execute(
-                                    "UPDATE session_sync_batches SET batch_state=?, integrity_status=?, last_error=?, "
+                                    "UPDATE session_sync_batches SET batch_state=?, integrity_status=?, gap_reason=?, last_error=?, "
                                     "next_retry_at=?, last_user_takeover=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                                    (st_fail, ist_fail, fail_why, retry_at, 1 if is_user else 0, bid),
+                                    (st_fail, ist_fail, (fail_detail if is_target_not_visible else ''), fail_detail, retry_at, 1 if is_user else 0, bid),
                                 )
                                 _finish_attempt(
-                                    db, att_id, stage='select_target', ok=False, failure_reason=fail_why,
+                                    db, att_id, stage='select_target', ok=False, failure_reason=fail_detail,
                                     identity_verified=False, user_takeover=is_user, now_ts=ts_now,
                                 )
                             db.execute(
                                 "UPDATE session_sync_tasks SET retry_count=retry_count+1, last_processed_at=CURRENT_TIMESTAMP, "
                                 "last_result=? WHERE id=?",
-                                (fail_why, tid),
+                                (fail_detail, tid),
                             )
-                        report['processed'].append({'task_id': tid, 'batch_id': bid, 'attempt_no': att_no, 'title': target_title, 'ok': False, 'reason': fail_why})
+                        report['processed'].append({
+                            'task_id': tid, 'batch_id': bid, 'attempt_no': att_no, 'title': target_title,
+                            'ok': False, 'reason': fail_why, 'safe_wait_reason': (fail_detail if is_target_not_visible else ''),
+                            'locate_paths_tried': (sel_res or {}).get('locate_paths_tried') or [],
+                            'scroll_steps': int((sel_res or {}).get('scroll_steps') or 0),
+                        })
                         if is_user:
                             report['aborted_by_user'] = True
                             user_took_over = True
@@ -3033,6 +3317,8 @@ def execute_pending_sync_cycle(
                         'last_synthetic_click_at': time.time(),
                         'last_synthetic_scroll_at': None,
                     }
+                    current_open_room_id = expected_rid
+                    syn_ctx.update(review_draft_binding_context(db, current_open_room_id))
                     if select_fn is None:
                         time.sleep(0.9)
 
@@ -3286,11 +3572,18 @@ def execute_pending_sync_cycle(
                                 if cb_res == 'user_active':
                                     user_took_over = True
                                     report['aborted_by_user'] = True
-                                elif cb_res == 'manual_review_popup':
-                                    # User requirement: when a non-current chat requires manual review / high-risk confirmation,
-                                    # keep DingTalk right on that target chat (draft already filled in composer!) and DO NOT switch back!
+                                elif cb_res == 'manual_review_popup_blocking':
+                                    # Explicit legacy opt-in only: keep DingTalk on the review chat.
                                     stay_on_target_for_review = True
                                     report['stay_on_target_for_review'] = True
+                                elif cb_res in ('manual_review_popup', 'manual_review_notified_nonblocking'):
+                                    # Phase 6 P0-03 / Build 4057-4058 P0-02: human review in one room must NEVER block
+                                    # reading/drafting/replying for other contacts. Refresh verified SHA-256 hashes of
+                                    # open assistant-filled review drafts so native `session_switch` preserves Contact A's
+                                    # composer draft untouched while switching safely to Contact B (or restoring origin)!
+                                    report['manual_review_nonblocking'] = True
+                                    if isinstance(syn_ctx, dict):
+                                        syn_ctx.update(review_draft_binding_context(db, current_open_room_id))
                             except Exception as _cb_exc:
                                 report['processed'][-1]['reply_cycle'] = 'error:' + type(_cb_exc).__name__
                     if user_took_over or stay_on_target_for_review:

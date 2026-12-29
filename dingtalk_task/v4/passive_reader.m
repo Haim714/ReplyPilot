@@ -1,6 +1,7 @@
 #define main unusedDesk
 #import "reader_trial.inc"
 #undef main
+#import "native_table_reader.inc"
 /* 仅在退出码 4 时输出脱敏状态类别，不含会话标题、正文或窗口坐标。 */
 static NSString *diagnoseStage(id web,NSString *room){
  NSString *why=ddReason?:@"";
@@ -77,8 +78,11 @@ static NSDictionary *fallbackEvidenceFor(NSDictionary *m,NSString *body,CGRect f
 }
 int main(int argc,char **argv){@autoreleasepool{
  [NSApplication sharedApplication];[NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited]; if(!AXIsProcessTrusted())return 2;
- if(argc!=1)return 3;
- NSDictionary *d=observeDD();id web=d[@"web"];NSString *room=d[@"room"];
+ BOOL allowNative=argc==2&&!strcmp(argv[1],"--native-readonly");
+ if(argc!=1&&!allowNative)return 3;
+ NSDictionary *d=observeDD();
+ if(allowNative&&!d&&[ddReason containsString:@"没有提供聊天网页"])d=ntObserve();
+ id web=d[@"web"];NSString *room=d[@"room"];
  if(!web||!room.length||[room containsString:@"未核实"]){
   NSString *stage=diagnoseStage(web,room);
   NSString *diag=[NSString stringWithFormat:@"web=%d|room=%lu|hdr=%@|why=%d",web!=nil,(unsigned long)room.length,lastHeaderDiag?:@"",(int)(ddReason.length)];
@@ -102,7 +106,7 @@ int main(int argc,char **argv){@autoreleasepool{
  NSMutableArray *rows=[NSMutableArray array],*ys=[NSMutableArray array],*evs=[NSMutableArray array];
  // The bubble fallback deliberately drops centered labels. Collect those independently.
  NSMutableArray *visible=[NSMutableArray array],*ordered=[d[@"rows"] mutableCopy];int budget=18000;
- positionedText(web,rect,0,&budget,visible);
+ if(![d[@"nativeTable"] boolValue])positionedText(web,rect,0,&budget,visible);
  for(NSDictionary *v in visible){
   CGRect b=[v[@"box"] rectValue];NSString *t=trim(v[@"text"]);
   if(!(timeLabel(t)||[t rangeOfString:@"^(今天|昨天|前天|刚刚|[0-9]+分钟前)$" options:NSRegularExpressionSearch].location!=NSNotFound)||fabs(CGRectGetMidX(b)-CGRectGetMidX(rect))>16||b.size.width>rect.size.width*.55)continue;
@@ -143,5 +147,6 @@ int main(int argc,char **argv){@autoreleasepool{
  if(!rows.count||[rows filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSArray *a,NSDictionary *unused){return ![a[1] isEqual:@"time"];}]].count==0)return 5;
  NSDictionary *meta=@{@"organization":d[@"profile41"]?:@"",@"room_meta":d[@"room_meta"]?:@{},
                       @"sender_evidence":evs,@"reader_version":@3};
+ if([d[@"nativeTable"] boolValue]){NSMutableDictionary *extra=[meta mutableCopy];extra[@"reader_path"]=@"native_table";cursor=d[@"nativeCursor"]?:NSNull.null;extra[@"native_bottom"]=d[@"nativeBottom"]?:@NO;extra[@"read_only"]=@YES;meta=extra;}
  NSData *data=[NSJSONSerialization dataWithJSONObject:@[room,rows,ys,cursor,meta] options:0 error:nil];
  fwrite(data.bytes,1,data.length,stdout);return 0;}}

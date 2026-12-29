@@ -66,8 +66,15 @@ class Carry(unittest.TestCase):
         self.assertFalse(bg.recheck_before_sidebar(db,h,1,page,None,False))
         with db:
             db.execute('UPDATE snapshots SET batch=? WHERE id=4',(json.dumps(rows),))
-        self.assertTrue(bg.recheck_before_sidebar(db,h,1,page,None,False))
-        self.assertFalse(bg.recheck_before_sidebar(db,h,1,page,None,False))
+        from unittest.mock import patch as _mock_patch
+        _stub_probe = lambda expected_room_title=None: {
+            'ok': True, 'independent_bottom_evidence': True, 'reason': 'ax_content_bottom_geometry',
+            'jump_hint': False, 'has_content_geometry': True, 'at_bottom_geometry': True,
+            'room': expected_room_title or '',
+        }
+        with _mock_patch.object(bg, 'independent_bottom_probe', side_effect=_stub_probe):
+            self.assertTrue(bg.recheck_before_sidebar(db,h,1,page,None,False))
+            self.assertFalse(bg.recheck_before_sidebar(db,h,1,page,None,False))
         fixture.DS.discover(db,fixture._mk_sidebar_payload([(page[0],rows[-1][3],'12:03',0)]),current_room=page[0])
         self.assertFalse(fixture.AS.has_incomplete_batch(db,1)[0])
         self.assertEqual(db.execute('SELECT task_state,unread,last_confirmed_event_id FROM session_sync_tasks').fetchone(),

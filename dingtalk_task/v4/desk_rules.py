@@ -65,7 +65,9 @@ def review_groups(db, *, include_archived=False):
     return sorted(groups,key=lambda g:g['stamp'],reverse=True)
 
 
-def handle_review(db,selection):
+def handle_review(db,selection,*,ledger_state='已取消',ledger_reason='user_marked_handled',receipt_id=None):
+    import message_ledger as ml
+    now_t=time.time()
     with db:
         db.execute('BEGIN IMMEDIATE')
         group=next((g for g in review_groups(db) if g['selection']==selection),None)
@@ -73,9 +75,22 @@ def handle_review(db,selection):
             raise ValueError('审核列表已更新，请重新核对后再操作。')
         ids=group['ids']
         count=db.executemany('UPDATE inbox_review SET handled=? WHERE room=? AND tail=? AND handled IS NULL',
-            [(time.time(),group['room'],tail) for tail in ids]).rowcount
+            [(now_t,group['room'],tail) for tail in ids]).rowcount
         if count!=len(ids):
             raise ValueError('审核状态变化，请刷新后重试。')
+        for tail in ids:
+            ml.mark_review_handled(
+                db, group['room'], tail,
+                terminal_state=ledger_state, terminal_reason=ledger_reason,
+                receipt_id=receipt_id, now_ts=now_t,
+            )
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='review_handoffs'").fetchone():
+            hstate = 'sent_by_user_popup' if ledger_reason == 'sent_by_user_popup' else 'user_dismissed'
+            for tail in ids:
+                db.execute(
+                    "UPDATE review_handoffs SET state=? WHERE room=? AND tail=? AND state IN ('filled','occupied','reserved')",
+                    (hstate, group['room'], tail),
+                )
         more=dm.prior_review(db,group['room'],-1)
     return f'已处理 {count} 条，不会补发。'+('该私聊仍有待审核消息。' if more else '该私聊已无待审核消息。')
 
@@ -229,12 +244,19 @@ def act(db,q):
     if op=='abnormalDraftsSummary':
         import autopilot
         return autopilot.classify_abnormal_drafts(db)
+    if op=='recentRoundDiagnostics':
+        import autopilot
+        lim = int(q.get('limit', 20) or 20)
+        return dict(ok=True, rounds=autopilot.recent_round_diagnostics(db, svc.read_health(), limit=lim))
     if op=='reconcileAbnormalDrafts':
         import inbox_pipeline as _ip_rec
         return _ip_rec.reconcile_historical_abnormal_drafts(db)
     if op=='versionDetails':
         import deploy_formal_app as dfa
         return dfa.collect_version_details()
+    if op=='exportDiagnostics':
+        import autopilot
+        return autopilot.export_desensitized_diagnostics(db, svc.read_health(), write_file=bool(q.get('write_file', True)))
     if op=='setLoginAutostart':
         import autopilot
         return autopilot.set_login_autostart(bool(q.get('enabled')))

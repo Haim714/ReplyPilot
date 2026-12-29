@@ -178,7 +178,8 @@ def notify(state):
 
 def _visible(db,h,room,person,ids,title):
     import background_sync as bg
-    meta={}; actual,rows=bg.read(meta); w=bg.window_state()
+    from native_reply import reread
+    meta={}; actual,rows=reread(db,room,meta); w=bg.window_state()
     if (actual!=title or bg.STOP.exists() or bg.scrolling() or not w.get('ok') or not w.get('window_bound')
             or w.get('dingtalk_pid')!=h['dingtalk_pid'] or w.get('number')!=h['window_number']
             or w.get('window_mode_7') not in (*sr.BG_MODES,'foreground_visible')
@@ -362,6 +363,11 @@ def _settle(db,room):
             for ot in open_tails:
                 db.execute('UPDATE inbox_review SET handled=? WHERE tail=? AND handled IS NULL', (now, ot))
                 db.execute("UPDATE review_handoffs SET state='self_reply_seen',self_event=? WHERE tail=? AND state IN ('filled','occupied','reserved')", (self_eid, ot))
+                try:
+                    import message_ledger as ml
+                    ml.mark_review_handled(db, room, ot, terminal_state='已人工回复', terminal_reason='user_replied_in_dingtalk', now_ts=now)
+                except Exception:
+                    pass
 
 
 def settle_only(db, h):

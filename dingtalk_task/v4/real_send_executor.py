@@ -907,6 +907,20 @@ def _check_db_gates_in_tx(
     except sqlite3.Error:
         return False, 'pending_check_error', 'BLOCKED', '无法核实待定位消息状态，安全阻断发送'
 
+    # Pre-authorization cutoff (mirrors inbox_pipeline.complete()): ancient historical gaps/failed
+    # batches from days before the user's active DM/group rule do not freeze live authorized sends,
+    # while ANY post-authorization, live, or untimestamped gap/batch still strictly fail-closes!
+    _auth_cutoff = None
+    try:
+        import personal_rules as _pr_cut, group_rules as _gr_cut
+        _r_cut = _pr_cut.get(db, rid)
+        _g_cut = _gr_cut.get(db, rid) if not _r_cut else None
+        _ch_ts = (_r_cut.get('changed') if _r_cut else None) or (_g_cut.get('changed') if _g_cut else None)
+        if _ch_ts:
+            _auth_cutoff = float(_ch_ts) - 5.0
+    except Exception:
+        _auth_cutoff = None
+
     try:
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_gaps'").fetchone():
             mx_r = db.execute("SELECT max(position) FROM context_events WHERE room=?", (rid,)).fetchone()
@@ -914,7 +928,8 @@ def _check_db_gates_in_tx(
             for gst, st_at, lt_pos in db.execute("SELECT state, started_at, last_trusted_position FROM sync_gaps WHERE room=? AND state NOT IN ('resolved')", (rid,)).fetchall():
                 age_g = (now_ts - float(st_at)) if st_at else 0.0
                 is_old = bool(gst in ('needs_recheck', 'unverified') and age_g > 3600.0 and lt_pos is not None and mx_p is not None and int(lt_pos) < int(mx_p) - 3)
-                if not is_old:
+                is_pre_auth_hist = bool(_auth_cutoff is not None and st_at is not None and float(st_at) < _auth_cutoff and age_g > 3600.0 and gst in ('needs_recheck', 'unverified'))
+                if not is_old and not is_pre_auth_hist:
                     return False, 'live_sync_gap_open', 'BLOCKED', '当前会话存在未关闭的实时同步缺口，已阻止发送'
     except sqlite3.Error:
         return False, 'sync_gap_check_error', 'BLOCKED', '无法核实同步缺口状态，安全阻断发送'
@@ -924,8 +939,31 @@ def _check_db_gates_in_tx(
             sb_cols = {r[1] for r in db.execute("PRAGMA table_info(session_sync_batches)").fetchall()}
             st_col = 'batch_state' if 'batch_state' in sb_cols else ('status' if 'status' in sb_cols else None)
             if st_col and 'room_id' in sb_cols:
-                if DE.blocking_sync_batch(db,rid,sb_cols,st_col):
-                    return False, 'incomplete_sync_batch_active', 'BLOCKED', '会话存在未完成增量同步批次，已阻止发送'
+                blk_b = DE.blocking_sync_batch(db,rid,sb_cols,st_col)
+                if blk_b:
+                    _allow_pre_auth_batch = False
+                    if _auth_cutoff is not None:
+                        import auto_sync as _as_chk
+                        _has_live_inc, _ = _as_chk.has_incomplete_batch(db, rid)
+                        if not _has_live_inc:
+                            _ts_cols = [c for c in ('last_incoming_at', 'updated_at', 'created_at') if c in sb_cols]
+                            if _ts_cols:
+                                _brow = db.execute(
+                                    f"SELECT {', '.join(_ts_cols)} FROM session_sync_batches WHERE id=?",
+                                    (int(blk_b[0]),),
+                                ).fetchone()
+                                _b_ep = None
+                                for _v in (_brow or ()):
+                                    if isinstance(_v, (int, float)) and _v > 1e8:
+                                        _b_ep = float(_v); break
+                                    if _v:
+                                        _b_ep = DE._parse_captured_epoch(_v)
+                                        if _b_ep:
+                                            break
+                                if _b_ep is not None and _b_ep < _auth_cutoff and (now_ts - _b_ep) > 3600.0:
+                                    _allow_pre_auth_batch = True
+                    if not _allow_pre_auth_batch:
+                        return False, 'incomplete_sync_batch_active', 'BLOCKED', '会话存在未完成增量同步批次，已阻止发送'
     except sqlite3.Error:
         return False, 'sync_batch_check_error', 'BLOCKED', '无法核实增量同步批次状态，安全阻断发送'
 

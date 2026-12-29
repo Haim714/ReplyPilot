@@ -128,7 +128,13 @@ def build(db):
         elif sender_button==done and reviews:
             tail,title,reason,_=reviews[queue.indexOfSelectedItem()]
             if alert('已在钉钉处理这条消息？',f'{title}  ·  #{tail}  ·  {dm.REASONS.get(reason,reason)}\n只结束提醒，不发送消息，不重新分析。','标为已处理'):
-                with db:db.execute('UPDATE inbox_review SET handled=? WHERE tail=? AND handled IS NULL',(time.time(),tail))
+                now_t=time.time()
+                with db:
+                    row_r=db.execute('SELECT room FROM inbox_review WHERE tail=? AND handled IS NULL',(tail,)).fetchone()
+                    db.execute('UPDATE inbox_review SET handled=? WHERE tail=? AND handled IS NULL',(now_t,tail))
+                    if row_r:
+                        import message_ledger as ml
+                        ml.mark_review_handled(db, row_r[0], tail, terminal_state='已取消', terminal_reason='user_marked_handled', now_ts=now_t)
     def dispatch(obj):
         try:
             if obj in (mode,style):preview();return

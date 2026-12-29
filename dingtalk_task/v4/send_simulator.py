@@ -284,12 +284,16 @@ class DingTalkAdapter(SendAdapter):
         health_fresh = (hb > 0 and hb_age <= eff_max_age)
         # S0-03 (Build 4030): When executing, also ensure window_probe_ts (if recorded) is fresh (<= eff_max_age)!
         wp_ts = h.get('window_probe_ts')
-        if for_execution and wp_ts is not None:
+        wp_age = None
+        if wp_ts is not None:
             try:
-                if (ts - float(wp_ts)) > eff_max_age:
+                wp_age = round(max(0.0, ts - float(wp_ts)), 2)
+                if for_execution and (ts - float(wp_ts)) > eff_max_age:
                     health_fresh = False
             except (ValueError, TypeError):
-                health_fresh = False
+                wp_age = None
+                if for_execution:
+                    health_fresh = False
 
         err = str(h.get('error') or '').strip().lower()
         state = str(h.get('state') or '').strip().lower()
@@ -301,7 +305,15 @@ class DingTalkAdapter(SendAdapter):
         disk_ok = bool(h.get('storage_ok', True)) and (str(h.get('db_identity') or '') == 'ok')
         dt_running = err not in ('dingtalk_not_running', 'no_dingtalk_window', 'process_not_found') and state != 'dingtalk_not_running'
         win_min = (wstate == 'minimized') or (err == 'window_minimized') or bool(h.get('window_minimized', False))
-        non_chat = (err == 'non_chat_page') or (state == 'non_chat_page') or (compat == 'structure_not_visible')
+        _native_verified_chat = (
+            str(h.get('reader_path') or '') == 'native_table'
+            and state == 'native_listening'
+            and bool(h.get('session_verified'))
+            and bool(h.get('bottom_evidence_trusted'))
+            and bool(h.get('active_room_id'))
+            and not err
+        )
+        non_chat = (err == 'non_chat_page') or (state == 'non_chat_page') or (compat == 'structure_not_visible' and not _native_verified_chat)
 
         # P0-03 (Build 4029): NEVER fabricate account verification from hardcoded 'default' + heartbeat!
         raw_acct = str(h.get('account_id') or '').strip()
@@ -347,7 +359,7 @@ class DingTalkAdapter(SendAdapter):
             and (active_rid is not None and active_rid > 0) and win_bound
         )
 
-        input_present = bool(h.get('window_input_box', 0)) or (str(caps.get('input_box') or '') == 'ok')
+        input_present = bool(h.get('window_input_box', 0)) or bool(h.get('input_box_verified', False)) or (str(caps.get('input_box') or '') == 'ok')
         raw_ime = h.get('ime_composing', False)
         ime_unknown = ('ime_composing' in h and raw_ime is None)
         ime_comp = bool(raw_ime)
@@ -358,9 +370,9 @@ class DingTalkAdapter(SendAdapter):
         # NEVER treat empty `input_box_text` or missing `input_box_empty` as verified empty!
         _bad_input_states = ('unknown', 'unreadable_unknown', 'not_found', 'ime_unknown')
         explicit_ver = h.get('input_box_verified') if 'input_box_verified' in h else None
-        if explicit_ver is False or (input_state in _bad_input_states) or ime_unknown:
+        if (explicit_ver is not None and not bool(explicit_ver)) or (input_state in _bad_input_states) or ime_unknown:
             has_input_evidence = False
-        elif explicit_ver is True:
+        elif explicit_ver is not None and bool(explicit_ver):
             has_input_evidence = ('input_box_empty' in h) or (input_state == 'empty_verified') or bool(h.get('input_box_not_empty', False)) or bool(str(h.get('input_box_text') or '').strip())
         else:
             # Legacy telemetry dict without explicit `input_box_verified`: require explicit boolean `input_box_empty` and non-unknown state!
@@ -368,7 +380,7 @@ class DingTalkAdapter(SendAdapter):
         input_non_empty = (
             bool(h.get('input_box_not_empty', False))
             or bool(str(h.get('input_box_text') or '').strip())
-            or (h.get('input_box_empty') is False)
+            or (h.get('input_box_empty') is not None and not bool(h.get('input_box_empty')))
             or ime_comp
             or input_state in ('has_unsent_text', 'user_typing', 'ime_composing')
         )
@@ -398,15 +410,52 @@ class DingTalkAdapter(SendAdapter):
         if non_chat and room_id is not None:
             active_rid = -1
 
+        acct_fail_reasons = []
+        if not health_fresh:
+            acct_fail_reasons.append('health_stale')
+        if not disk_ok:
+            acct_fail_reasons.append('disk_or_db_identity_unverified')
+        if 'account_verified' not in h:
+            acct_fail_reasons.append('missing_account_verified_field')
+        elif not bool(h.get('account_verified')):
+            acct_fail_reasons.append('account_verified_false')
+        if not raw_acct:
+            acct_fail_reasons.append('empty_account_id')
+        if acct_src in (
+            'unverified_default_only',
+            'account_changed_reconfirm_required',
+            'account_reconfirm_required_after_app_restart',
+            'account_binding_expired',
+            'none',
+        ):
+            acct_fail_reasons.append(f'source:{acct_src}')
+        account_diag = {
+            'snapshot_seq': int(h.get('snapshot_seq') or 0),
+            'heartbeat_age_sec': round(hb_age, 2),
+            'window_probe_age_sec': wp_age,
+            'max_age_sec': eff_max_age,
+            'health_fresh': bool(health_fresh),
+            'disk_ok': bool(disk_ok),
+            'raw_account_present': bool(raw_acct),
+            'account_flag': bool(h.get('account_verified', False)),
+            'live_account_flag': bool(h.get('live_account_verified', False)),
+            'account_evidence_source': acct_src,
+            'transient_probe_status': str(h.get('transient_probe_status') or ''),
+            'reader_path': str(h.get('reader_path') or ''),
+            'fail_reasons': acct_fail_reasons,
+        }
+
         return {
             'readonly_checked': True,
             'readonly_source': 'dingtalk_live_health',
             'health_fresh': health_fresh,
             'heartbeat_age_sec': round(hb_age, 1),
+            'snapshot_seq': int(h.get('snapshot_seq') or 0),
             'account_verified': acct_verified,
             'account_evidence_source': acct_src,
             'account_verified_at': acct_ver_at,
             'account_confidence': acct_conf,
+            'account_diag': account_diag,
             'session_evidence_verified': session_ev_verified,
             'window_bound': win_bound,
             'chat_window_count': chat_win_cnt,

@@ -137,7 +137,18 @@ static const char *prepare(NSDictionary *q, BOOL write) {
     CGRect box=boxOf(w);int onscreen=0,number=resolveCGWindowNumber(app.processIdentifier,box,&onscreen);
     if(!number || !onscreen || number!=[q[@"win"] intValue] || [av(w,kAXMinimizedAttribute) boolValue])return "window_changed";
     BridgeInspect s={0};AXUIElementRef comp=NULL;int budget=7000;NSString *text=@"";
-    inspectForComposer(win,box,0,&budget,&s,&comp,NULL,&text);
+    NSDictionary *nt=ntPage(win);
+    if(nt){
+        if(![nt[@"room"] isEqual:q[@"title"]])return "title_changed";
+        if(![nt[@"nativeBottom"] boolValue])return "unsafe_composer";
+        id editor=nt[@"editor"], parent=ntAttr(editor,kAXParentAttribute);
+        id pane=parent?ntAttr(parent,kAXParentAttribute):nil;
+        if(!pane)return "unsafe_composer";
+        s.hasChatArea=1;
+        inspectForComposer(editor,box,0,&budget,&s,&comp,NULL,&text);
+        for(id c in children(pane))if([roleOf(c) isEqual:@"AXButton"]&&ntBox(c).origin.y>=ntBox(editor).origin.y)
+            inspectForComposer(c,box,0,&budget,&s,&comp,NULL,&text);
+    }else inspectForComposer(win,box,0,&budget,&s,&comp,NULL,&text);
     id holder=CFBridgingRelease(comp);comp=(__bridge AXUIElementRef)holder;
     if(!comp || budget<=0 || !s.hasChatArea || s.composerCount!=1 || !s.enabled || !s.editable || !s.verified ||
         s.sendButtonCount!=1 || !CGRectContainsRect(box,s.composerBox) || s.imeComposing)return "unsafe_composer";

@@ -251,6 +251,129 @@ def verified_group_speaker(db, room, ids, person, mode):
     return False
 
 
+_SIDEBAR_TAG_RE = re.compile(r'^(?:\[(?:有人@我|@我|有新消息|草稿)\]\s*)+')
+
+
+def resolve_native_group_mentions(db, room, room_title, new_other_events, *, sidebar_preview=None, pid=0):
+    """Bridge Native Cocoa DingTalk's `U+FFFC` (NSTextAttachment) @mention chips in group bubbles
+    using the exact plain-text sidebar preview from `native_sidebar --scan` (same window/PID).
+    Records a protected `source='native_sidebar'` row in `message_relations` ONLY when:
+      1) bubble body contains `\\uFFFC`,
+      2) sidebar row uniquely matches `room_title`,
+      3) sidebar `speaker:` prefix matches the event's verified human speaker,
+      4) `@token` matches `self_aliases(db)` with NO `@all`/`@所有人` and NO `@other`,
+      5) non-@ body text matches (exact or truncated-preview prefix).
+    NEVER mutates `events.body` (preserving 100% native AX alignment!)."""
+    if not new_other_events or not room or not room_title:
+        return 0
+    cand_events = [(int(eid), int(aid), str(body or '')) for eid, aid, body in new_other_events if '\ufffc' in str(body or '')]
+    if not cand_events:
+        return 0
+    if not _exists(db, 'message_relations'):
+        return 0
+
+    preview = sidebar_preview
+    if preview is None:
+        try:
+            import native_multiroom as nmr
+            scan = nmr.scan_sidebar(max_rows=60, expected_pid=int(pid or 0))
+            if not isinstance(scan, dict) or not scan.get('ok'):
+                return 0
+            hits = [r for r in (scan.get('rows') or []) if str(r.get('title') or '').strip() == str(room_title).strip()]
+            if len(hits) != 1:
+                return 0
+            preview = str(hits[0].get('preview') or '')
+        except Exception:
+            return 0
+    pv = _SIDEBAR_TAG_RE.sub('', str(preview or '').strip()).strip()
+    if not pv or '@' not in pv:
+        return 0
+    # Split "speaker: rest" (supports both ASCII ':' and CJK '：')
+    sep_idx = -1
+    for ch in (':', '：'):
+        idx = pv.find(ch)
+        if idx > 0 and (sep_idx < 0 or idx < sep_idx):
+            sep_idx = idx
+    if sep_idx <= 0:
+        return 0
+    sp_prefix = pv[:sep_idx].strip()
+    rest = pv[sep_idx + 1:].strip()
+    if not sp_prefix or not rest:
+        return 0
+    # Strictly reject @all / @所有人 / @everyone!
+    if MENTION_ALL_RE.search(rest):
+        return 0
+    tokens = AT_TOKEN_RE.findall(rest)
+    if not tokens:
+        return 0
+    aliases = self_aliases(db)
+    if not aliases:
+        return 0
+    # ALL @tokens in this preview must match self (never trigger when @other is present!)
+    matched_alias = ''
+    for tok in tokens:
+        hit_al = next((al for al in aliases if tok == al or al in tok or tok in al), None)
+        if not hit_al:
+            return 0
+        if not matched_alias:
+            matched_alias = hit_al
+    # Strip @tokens from rest and compare with body stripped of \ufffc
+    rest_clean = re.sub(r'\s+', '', AT_TOKEN_RE.sub('', rest))
+
+    # Resolve self person & identity for message_relations
+    self_p = db.execute(
+        "SELECT id FROM people WHERE (kind='self' OR id=1) AND platform='dingtalk' ORDER BY CASE WHEN kind='self' THEN 0 ELSE 1 END, id LIMIT 1"
+    ).fetchone()
+    self_pid = int(self_p[0]) if self_p else 1
+    self_i = db.execute(
+        "SELECT id FROM identities WHERE room=? AND (person=? OR sender_type='self') ORDER BY id LIMIT 1",
+        (int(room), self_pid),
+    ).fetchone()
+    self_aid = int(self_i[0]) if self_i else None
+
+    # Match latest candidate event first (sidebar preview reflects the latest message in the group)
+    written = 0
+    for eid, aid, body in reversed(cand_events):
+        sp_rows = db.execute(
+            """SELECT coalesce(i.label,''), coalesce(i.display_name,''),
+                      coalesce(p.display_name,''), coalesce(p.name,'')
+               FROM identities i
+               LEFT JOIN identity_links l ON l.identity_id=i.id
+               LEFT JOIN people p ON p.id=coalesce(l.person_id, i.person)
+               WHERE i.room=? AND i.id=? AND i.sender_type='human' AND coalesce(i.auto_link_blocked,0)=0""",
+            (int(room), aid),
+        ).fetchone()
+        if not sp_rows:
+            continue
+        sp_names = {str(x).strip() for x in sp_rows if str(x or '').strip()}
+        if sp_prefix not in sp_names:
+            continue
+        body_clean = re.sub(r'\s+', '', body.replace('\ufffc', ''))
+        if body_clean == rest_clean:
+            text_ok = True
+        elif body_clean and rest_clean:
+            min_len = min(4, len(body_clean), len(rest_clean))
+            text_ok = len(rest_clean) >= min_len and (
+                body_clean.startswith(rest_clean) or rest_clean.startswith(body_clean)
+            )
+        else:
+            text_ok = False
+        if not text_ok:
+            continue
+        with db:
+            db.execute(
+                """INSERT OR REPLACE INTO message_relations(
+                    event_id, room, relation_type, target_event_id, target_person_id,
+                    target_identity_id, target_name, evidence, confidence, source, active,
+                    invalidated_at, invalidated_reason
+                ) VALUES(?,?,'mention',NULL,?,?,?,'native_sidebar_at_self',0.98,'native_sidebar',1,NULL,NULL)""",
+                (eid, int(room), self_pid, self_aid, matched_alias),
+            )
+        written += 1
+        break
+    return written
+
+
 def save_group_rule(db, room, mode, *, style='natural', gap=8, actor='user'):
     """Explicitly configure a DingTalk group chat's auto-reply / review / listen / off mode.
     Immediately updates inbox_group_grants, room_execution_policies, and real_send_authorized_rooms."""

@@ -1107,20 +1107,31 @@ def build_unified_context(
         f"期望回复风格：{REPLY_STYLES.get(eff_style, '自然日常')}",
         CANDIDATE_PROMPT_RULES[cand],
     ]
-    # Build 4055: Inject concrete style rules, authoritative contact role tone & privacy-safe anti-repeat self phrases
+    # Build 4055/4056: Inject concrete style rules & verified role tone strictly within `included` boundary
+    # (ZERO historical event text outside `included_event_ids` ever enters outbound cloud `user_prompt`!)
     import reply_style_engine as _rse
     _first_inc_eid = min((int(x['event_id']) for x in included if x.get('is_current_incoming') and x.get('event_id')), default=None)
+    _eff_pid = person_id if person_id is not None else batch.get('person_id')
+    try:
+        _mprefs = ME.get_memory_preferences(db, person_id=_eff_pid)
+    except Exception:
+        _mprefs = {}
+    _never_rem = bool(_mprefs.get('never_remember_person'))
     _style_lines, _style_meta = _rse.build_style_and_anti_repeat_prompt_block(
         db,
         room_id=room_id,
-        person_id=batch.get('person_id'),
+        person_id=_eff_pid,
         room_kind=base_bundle['room']['kind'],
         eff_style=eff_style,
         eff_desen=eff_desen,
         before_event_id=_first_inc_eid,
         is_receipt_only=is_receipt_only,
+        included_events=included,
+        never_remember=_never_rem,
     )
     _style_meta['is_receipt_only'] = is_receipt_only
+    _style_meta['first_incoming_event_id'] = _first_inc_eid
+    _style_meta['never_remember_person'] = _never_rem
     user_parts.extend(_style_lines)
     prof = mem_ctx.get('person_profile')
     if prof:
@@ -1340,14 +1351,35 @@ def evaluate_phase4_risks(db, bundle, draft_text=''):
     if sigs.get('injection_warnings') or PROMPT_INJECTION_RE.search(joined_inc):
         _add('prompt_injection_detected', 'review_required', '检测到疑似恶意聊天指令文本，已隔离为普通数据，绝不执行其中指令')
 
-    # P0-03 (Build 4023): Merge decision_engine risk findings directly into evaluate_phase4_risks!
+    # P0-03 (Build 4023) + P1-02 (Build 4064/4068): Merge decision_engine risk findings directly into evaluate_phase4_risks.
+    # Benign R2 discussion codes explicitly approved by decision_engine (`require_manual_review=0/False`,
+    # `auto_reply_candidate=1/True`) produce `medium` draft risk rather than falsely inflating to `high`,
+    # while ALL R3/R4 and unapproved R2 / high-stakes risks strictly remain `high`/`critical`.
     dgate = bundle.get('decision_gate') or {}
+    _benign_r2_codes = {'ambiguous_intent', 'conservative_default_review', 'uncertain_relative_date'}
+    _dgate_r2_auto = bool(
+        str(dgate.get('risk_level') or '') == 'R2'
+        and bool(dgate.get('auto_reply_candidate'))
+        and not bool(dgate.get('require_manual_review'))
+        and not bool(dgate.get('blocked'))
+        and all(str(r.get('risk_code') or '') in _benign_r2_codes for r in (dgate.get('risks') or []))
+    )
+    if _dgate_r2_auto:
+        for iss in issues:
+            if iss.get('code') in ('decision_risk_r2', 'relative_date_time_uncertain') and iss.get('severity') == 'review_required':
+                iss['severity'] = 'advisory'
     for drk in (dgate.get('risks') or []):
         rc = str(drk.get('risk_code') or '')
         rl = str(drk.get('risk_level') or 'R2')
         rz = str(drk.get('reason_zh') or '决策风险提示')
         if rc:
-            _add(rc, 'block' if rl == 'R4' else 'review_required', rz)
+            if rl == 'R4':
+                sev = 'block'
+            elif rl == 'R2' and _dgate_r2_auto and rc in _benign_r2_codes:
+                sev = 'advisory'
+            else:
+                sev = 'review_required'
+            _add(rc, sev, rz)
             if rc == 'prompt_injection_attack':
                 _add('prompt_injection_detected', 'block', rz)
             if rc in ('quote_discount_price_commitment', 'contract_legal_liability', 'payment_schedule_or_billing', 'financial_transfer_payment'):
@@ -1364,7 +1396,8 @@ def evaluate_phase4_risks(db, bundle, draft_text=''):
 
     has_block = any(i['severity'] == 'block' for i in issues)
     has_review = any(i['severity'] == 'review_required' for i in issues)
-    risk_level = 'critical' if has_block else ('high' if has_review else 'low')
+    has_advisory = any(i['severity'] == 'advisory' for i in issues)
+    risk_level = 'critical' if has_block else ('high' if has_review else ('medium' if has_advisory else 'low'))
     return {
         'ok': not has_block,
         'risk_level': risk_level,
@@ -3265,32 +3298,43 @@ def analyze_and_draft(
     advice_code = _normalize_catalog_code(data.get('reply_advice_code'), REPLY_ADVICE_CATALOG, _ADVICE_ALIASES, 'insufficient_context')
     draft_text = str(data.get('draft_text') or '').strip()
 
-    # Build 4055: Zero-latency anti-repetition backstop for casual greeting/ping replies that still
-    # verbatim/near-verbatim repeat our immediately preceding self replies in this room.
+    # Build 4055/4056: Strictly LOCAL post-generation anti-repetition backstop (reads recent same-room
+    # self phrasing locally on-device — NEVER uploaded to cloud when outside `included_event_ids`!).
     _smeta_post = bundle.get('style_meta') or {}
-    if (draft_text and not polish_draft_text and not _smeta_post.get('is_receipt_only')
-            and _smeta_post.get('recent_self_avoid') and not use_mock):
+    if draft_text and not polish_draft_text and not _smeta_post.get('is_receipt_only') and not use_mock:
         try:
             import personal_rules as _dm_post
             import reply_style_engine as _rse_post
-            _inc_bodies = [str(x.get('desensitized_body') or '') for x in (bundle.get('included') or []) if x.get('is_current_incoming')]
-            _dlg_flag = True
             base_room_kind = (bundle.get('room') or {}).get('kind')
-            if strict_inbox and base_room_kind == 'direct':
-                _rl_p = _dm_post.get(db, room_id)
-                if _rl_p and _rl_p.get('mode') == 'natural':
-                    _dlg_flag = bool(_dm_post.expanded(db, room_id, _rl_p.get('person'), trig_ids))
-            _new_draft, _was_div = _rse_post.diversify_repetitive_reply(
-                draft_text,
-                _inc_bodies,
-                _smeta_post.get('recent_self_avoid') or [],
-                style=eff_style,
-                role=_smeta_post.get('contact_role') or '',
-                dialogue=_dlg_flag,
-                db=db,
-            )
-            if _was_div and _new_draft:
-                draft_text = _new_draft
+            _local_avoid = list(_smeta_post.get('prompt_recent_self_avoid') or [])
+            _never_rem_post = bool(_smeta_post.get('never_remember_person'))
+            if room_id is not None and not _never_rem_post:
+                for _p in _rse_post.collect_recent_self_avoid_phrases(
+                    db, room_id,
+                    before_event_id=_smeta_post.get('first_incoming_event_id'),
+                    limit=6, desensitize=True, room_kind=base_room_kind,
+                ):
+                    if _p not in _local_avoid:
+                        _local_avoid.append(_p)
+                _local_avoid = _local_avoid[:6]
+            if _local_avoid:
+                _inc_bodies = [str(x.get('desensitized_body') or '') for x in (bundle.get('included') or []) if x.get('is_current_incoming')]
+                _dlg_flag = True
+                if strict_inbox and base_room_kind == 'direct':
+                    _rl_p = _dm_post.get(db, room_id)
+                    if _rl_p and _rl_p.get('mode') == 'natural':
+                        _dlg_flag = bool(_dm_post.expanded(db, room_id, _rl_p.get('person'), trig_ids))
+                _new_draft, _was_div = _rse_post.diversify_repetitive_reply(
+                    draft_text,
+                    _inc_bodies,
+                    _local_avoid,
+                    style=eff_style,
+                    role=_smeta_post.get('contact_role') or '',
+                    dialogue=_dlg_flag,
+                    db=db,
+                )
+                if _was_div and _new_draft:
+                    draft_text = _new_draft
         except Exception:
             pass
 

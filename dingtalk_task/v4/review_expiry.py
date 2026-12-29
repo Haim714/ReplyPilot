@@ -101,4 +101,9 @@ def archive_expired(db,room,person,author):
                 WHERE tail=? AND room=? AND reason=? AND handled IS NULL''',(now,eid,room,reason)).rowcount
             if changed!=1:
                 raise sqlite3.IntegrityError('review changed')
+            try:
+                import message_ledger as ml
+                ml.mark_review_handled(db, room, eid, terminal_state='已取消', terminal_reason='expired_unsent', now_ts=now)
+            except Exception:
+                pass
     return len(holds)

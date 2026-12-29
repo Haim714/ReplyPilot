@@ -8,6 +8,14 @@ from unittest.mock import patch
 
 import ai_assistant
 import background_ops as ops
+
+
+# 逻辑增量 4062/4063: deterministic AX bottom probe stub scoped strictly to module lifecycle (NEVER mutates on import!).
+def _test_independent_bottom_probe(expected_room_title=None):
+    return {'ok': True, 'independent_bottom_evidence': True, 'reason': 'test_ax_content_bottom_geometry',
+            'jump_hint': False, 'has_content_geometry': True, 'at_bottom_geometry': True,
+            'room': expected_room_title or ''}
+
 import background_sync as sync
 import discover_sessions as discovery
 import foreground_capture as foreground
@@ -16,6 +24,21 @@ import notification_watcher as nw
 import passive_overlap as overlap
 import verify_inbox_pipeline as fixtures
 from check_passive_burst import coverage, unopened_wave
+
+_PROBE_PATCHER = None
+
+
+def setUpModule():
+    global _PROBE_PATCHER
+    _PROBE_PATCHER = patch.object(sync, 'independent_bottom_probe', _test_independent_bottom_probe)
+    _PROBE_PATCHER.start()
+
+
+def tearDownModule():
+    global _PROBE_PATCHER
+    if _PROBE_PATCHER is not None:
+        _PROBE_PATCHER.stop()
+        _PROBE_PATCHER = None
 
 
 class PassiveInbox(unittest.TestCase):

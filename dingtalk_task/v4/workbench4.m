@@ -368,7 +368,7 @@ static void mergeIncoming(NSMutableArray *rows,NSArray *extra){
  for(NSDictionary *candidate in extra){
   NSUInteger idx=[rows indexOfObjectPassingTest:^BOOL(NSDictionary *old,NSUInteger i,BOOL *stop){return [old[@"row"] isEqual:candidate[@"row"]];}];
   if(idx==NSNotFound){BOOL mirror=NO;for(NSDictionary *r in rows)if([r[@"own"] boolValue]&&candidate[@"y"]&&r[@"y"]&&fabs([r[@"y"] doubleValue]-[candidate[@"y"] doubleValue])<20){mirror=YES;break;}if(!mirror)[rows addObject:candidate];}
-  
+
  }
 }
 
@@ -810,6 +810,7 @@ static BOOL fixedDD(NSDictionary *d){NSString *reply=@"你好，请留言。";AX
  NSMenuItem *iEmg=[[NSMenuItem alloc] initWithTitle:@"紧急停止全部自动发送" action:@selector(mbEmergencyStop:) keyEquivalent:@""];iEmg.target=self;[mbMenu addItem:iEmg];
  [mbMenu addItem:[NSMenuItem separatorItem]];
  mbAutostartItem=[[NSMenuItem alloc] initWithTitle:@"登录后静默自启（仅驻菜单栏）" action:@selector(mbToggleAutostart:) keyEquivalent:@""];mbAutostartItem.target=self;[mbMenu addItem:mbAutostartItem];
+ NSMenuItem *iDiag=[[NSMenuItem alloc] initWithTitle:@"导出脱敏诊断报告…" action:@selector(mbExportDiagnostics:) keyEquivalent:@""];iDiag.target=self;[mbMenu addItem:iDiag];
  mbVersionItem=[[NSMenuItem alloc] initWithTitle:@"版本：4.0" action:nil keyEquivalent:@""];mbVersionItem.enabled=NO;[mbMenu addItem:mbVersionItem];
  [mbMenu addItem:[NSMenuItem separatorItem]];
  NSMenuItem *iQuit=[[NSMenuItem alloc] initWithTitle:@"停止后台服务并退出" action:@selector(mbStopAndQuit:) keyEquivalent:@""];iQuit.target=self;[mbMenu addItem:iQuit];
@@ -850,6 +851,32 @@ static BOOL fixedDD(NSDictionary *d){NSString *reply=@"你好，请留言。";AX
 }
 -(void)mbToggleAutostart:(id)sender{
  [self runDeskActionPayload:@{@"action":@"setLoginAutostart",@"enabled":@(!loginAutostartEnabled)}];
+}
+-(void)mbExportDiagnostics:(id)sender{
+ dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+  NSString *script=[[replyExecutionScriptPath() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"desk_rules.py"];
+  NSTask *t=[NSTask new];t.executableURL=[NSURL fileURLWithPath:contactsPythonPath()];
+  t.arguments=@[@"-B",script,contactsDBPath()];NSPipe *inP=[NSPipe pipe],*outP=[NSPipe pipe];
+  t.standardInput=inP;t.standardOutput=outP;t.standardError=NSFileHandle.fileHandleWithNullDevice;
+  NSDictionary *res=nil;
+  if([t launchAndReturnError:nil]){
+   @try{
+    NSData *j=[NSJSONSerialization dataWithJSONObject:@{@"action":@"exportDiagnostics",@"write_file":@YES} options:0 error:nil];
+    [inP.fileHandleForWriting writeData:j];[inP.fileHandleForWriting closeFile];
+    NSData *d=[outP.fileHandleForReading readDataToEndOfFile];
+    id obj=[NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    if([obj isKindOfClass:NSDictionary.class])res=obj;
+   }@catch(NSException *e){}
+  }
+  dispatch_async(dispatch_get_main_queue(),^{
+   BOOL ok=[res[@"ok"] boolValue]&&[res[@"file_written"] boolValue]&&([res[@"report_path"] isKindOfClass:NSString.class]&&[res[@"report_path"] length]>0);
+   NSAlert *al=[NSAlert new];
+   al.messageText=ok?@"已导出脱敏诊断报告":@"导出诊断报告失败";
+   al.informativeText=res[@"message"]?:@"请确认外接盘与后台服务正常运行。";
+   [al addButtonWithTitle:@"好的"];
+   [al runModal];
+  });
+ });
 }
 -(void)mbOpenWorkbench:(id)sender{
  [NSApp activateIgnoringOtherApps:YES];

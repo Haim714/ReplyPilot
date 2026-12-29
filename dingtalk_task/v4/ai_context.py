@@ -376,14 +376,42 @@ def _room_has_open_conflict(db, rid):
 
 def _room_sync_gaps(db, rid):
     gaps = 0
+    live_gaps = 0
+    grant_since = None
+    try:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ack_grants'").fetchone():
+            gr = db.execute("SELECT granted FROM ack_grants WHERE room=? LIMIT 1", (rid,)).fetchone()
+            if gr and gr[0] is not None:
+                grant_since = float(gr[0])
+        if grant_since is None and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='group_auto_rules'").fetchone():
+            gr = db.execute("SELECT changed FROM group_auto_rules WHERE room=? LIMIT 1", (rid,)).fetchone()
+            if gr and gr[0] is not None:
+                grant_since = float(gr[0])
+    except Exception:
+        grant_since = None
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_gaps'").fetchone():
         gaps = db.execute(
             "SELECT count(*) FROM sync_gaps WHERE room=? AND state IN ('open','rechecking','needs_recheck','unverified','unverified_no_baseline')",
             (rid,),
         ).fetchone()[0]
+        if grant_since is not None:
+            live_gaps = db.execute(
+                "SELECT count(*) FROM sync_gaps WHERE room=? AND state IN ('open','rechecking','needs_recheck','unverified','unverified_no_baseline') AND coalesce(started_at, 0) >= ?",
+                (rid, grant_since - 300.0),
+            ).fetchone()[0]
+        else:
+            live_gaps = gaps
     pend = 0
+    live_pend = 0
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='view' AND name='pending_work'").fetchone():
         pend = db.execute("SELECT count(*) FROM pending_work WHERE room=?", (rid,)).fetchone()[0]
+        if grant_since is not None:
+            live_pend = db.execute(
+                "SELECT count(*) FROM pending_work WHERE room=? AND coalesce(unixepoch(first_seen), 0) >= ?",
+                (rid, grant_since - 300.0),
+            ).fetchone()[0]
+        else:
+            live_pend = pend
     inc_batch, inc_info = auto_sync.has_incomplete_batch(db, rid)
     hist_gap, hist_gap_info = auto_sync.has_historical_boundary_gap(db, rid)
     settling, settle_rem = auto_sync.is_burst_settling(db, rid)
@@ -416,7 +444,9 @@ def _room_sync_gaps(db, rid):
     ).fetchone()[0]
     return {
         'active_gaps': gaps,
+        'live_active_gaps': live_gaps,
         'pending_batches': pend,
+        'live_pending_batches': live_pend,
         'incomplete_sync_batch': bool(inc_batch),
         'incomplete_batch_info': inc_info,
         'historical_boundary_gap': bool(hist_gap),
@@ -1756,7 +1786,9 @@ def validate_ai_output(draft_text, context_bundle=None, forbidden_private_texts=
     if bundle.get('contact') and not bundle.get('contact_verified') and not scoped_receipt:
         issues.append({'code': 'unverified_contact_identity', 'severity': 'review_required', 'message': '联系人身份尚未确认，已禁止自动发送'})
     gaps = rm.get('sync_gaps') or {}
-    if (gaps.get('active_gaps') or 0) > 0 or (gaps.get('pending_batches') or 0) > 0:
+    eff_gaps = gaps.get('live_active_gaps', gaps.get('active_gaps')) if (scoped_receipt and not gaps.get('incomplete_sync_batch')) else gaps.get('active_gaps')
+    eff_pend = gaps.get('live_pending_batches', gaps.get('pending_batches')) if (scoped_receipt and not gaps.get('incomplete_sync_batch')) else gaps.get('pending_batches')
+    if (eff_gaps or 0) > 0 or (eff_pend or 0) > 0:
         issues.append({'code': 'incomplete_context_gap', 'severity': 'review_required', 'message': '会话存在同步缺口或待定位消息，上下文可能不完整，已禁止自动发送'})
     if gaps.get('incomplete_sync_batch'):
         inc_info = gaps.get('incomplete_batch_info') or {}
