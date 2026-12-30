@@ -28,4 +28,8 @@ Sources live in `dingtalk_task/v4/`. Local packaging requires setting `__V4_DIRE
 - `XINJIAN_V4_DIR`: script directory for the workbench.
 - `REPLYPILOT_PYTHON` and `REPLYPILOT_APP`: interpreter and deployment bundle paths.
 
-Review Accessibility permissions, account isolation and model configuration before live use. Do not run every script: legacy diagnostics and deployment utilities may access real data, switch chats or restart services. See [LICENSE](LICENSE) for rights reserved by the authors. No open-source license has been granted.
+Review Accessibility permissions, account isolation and model configuration before live use. Do not run every script: legacy diagnostics and deployment utilities may access real data, switch chats or restart services.
+
+## License
+
+ReplyPilot uses the [BSD Zero Clause License (0BSD)](LICENSE). Anyone may use, copy, modify and distribute the software for any purpose, including commercial and closed-source releases, with or without a fee. Attribution and source disclosure are not required. The software is provided as is, without warranty. Third-party components and services remain subject to their own licenses and terms.
