@@ -100,6 +100,8 @@ def _native_echo(db, room, person, owner, event, triggers, incoming):
     # transcript containing the trigger immediately followed by its self echo.
     if not triggers or not owner or not event:
         return None
+    import account_guard as _ag
+    acct = _ag.resolve_db_account_id(db)
     rows = db.execute('''SELECT e.body FROM real_send_receipts r
         JOIN ack_claims a ON a.task=r.task_id AND a.tail=? AND a.grant_id=r.context_version
         JOIN inbox_draft_jobs j ON j.tail=a.tail AND j.room=r.room_id
@@ -108,7 +110,7 @@ def _native_echo(db, room, person, owner, event, triggers, incoming):
         JOIN context_events e ON e.room=t.room AND e.id=r.self_event_id AND e.direction='self'
         JOIN context_events n ON n.room=e.room AND n.id=? AND n.direction='other' AND n.author=t.author
         WHERE r.room_id=? AND r.person_id=? AND r.task_id=? AND r.self_event_id=?
-          AND r.platform='dingtalk' AND r.account_id='default' AND r.room_kind='direct'
+          AND r.platform='dingtalk' AND r.account_id=? AND r.room_kind='direct'
           AND r.is_simulated=0 AND r.reply_kind='scoped_ack' AND r.platform_message_key=''
           AND r.anomaly=0 AND r.needs_manual_check=0 AND r.final_status IN ('CONFIRMED_LOCAL','DELIVERED')
           AND a.outcome IN ('CONFIRMED_LOCAL','DELIVERED') AND json(j.event_ids)=json(r.trigger_event_ids_json)
@@ -121,7 +123,7 @@ def _native_echo(db, room, person, owner, event, triggers, incoming):
             WHERE x.event_id=t.id AND y.event_id=e.id AND x.row_index<y.row_index)
           AND NOT EXISTS (SELECT 1 FROM real_send_receipts other WHERE other.id!=r.id
             AND other.is_simulated=0 AND other.self_event_id=e.id)
-        LIMIT 2''', (triggers[-1],incoming,room,person,owner,event)).fetchall()
+        LIMIT 2''', (triggers[-1],incoming,room,person,owner,event,acct)).fetchall()
     return rows[0] if len(rows)==1 else None
 
 

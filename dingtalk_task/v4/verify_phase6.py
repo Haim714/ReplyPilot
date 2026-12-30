@@ -455,8 +455,10 @@ class TestP002ModelParser100Cases(unittest.TestCase):
 
 class TestP003BackgroundTaskLifecycle(unittest.TestCase):
     def _make_db(self):
+        import test_account_fixture as taf
         db = sqlite3.connect(':memory:')
         self.addCleanup(db.close)
+        taf.stamp_test_db(db, taf.TEST_ACCOUNT_UUID)
         ops.install_background_ops_tables(db)
         with db:
             db.execute('CREATE TABLE conversations(id INTEGER PRIMARY KEY, title TEXT)')
@@ -483,7 +485,7 @@ class TestP003BackgroundTaskLifecycle(unittest.TestCase):
             db.execute("""INSERT INTO background_task_queue(
                 task_id, platform, account_id, window_number, room_id, room_title,
                 task_type, state, reason, payload_json, created_at, updated_at)
-                VALUES('BGQ-demo000001','dingtalk','default',84,11,'测试旧称','select_session',
+                VALUES('BGQ-demo000001','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),84,11,'测试旧称','select_session',
                        'QUEUED','resumed_after_window_readable',?,?,?)""",
                 (json.dumps({'source_key': 'session:43:66', 'unread_before': 1}), created, created))
         rep = ops.reconcile_stale_background_tasks(db)
@@ -504,7 +506,7 @@ class TestP003BackgroundTaskLifecycle(unittest.TestCase):
             db.execute("""INSERT INTO background_task_queue(
                 task_id, platform, account_id, window_number, room_id, room_title,
                 task_type, state, reason, payload_json, created_at, updated_at)
-                VALUES('BGQ-demo000002','dingtalk','default',84,11,'测试新称','select_session',
+                VALUES('BGQ-demo000002','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),84,11,'测试新称','select_session',
                        'DEGRADED_UNSUPPORTED','waiting_incoming_body_evidence',?,?,?)""",
                 (json.dumps({'source_key': 'session:43:70', 'unread_before': 1, 'batch_id': 91}), t_old, t_old))
         rep = ops.reconcile_stale_background_tasks(db)
@@ -520,7 +522,7 @@ class TestP003BackgroundTaskLifecycle(unittest.TestCase):
             db.execute("""INSERT INTO background_task_queue(
                 task_id, platform, account_id, window_number, room_id, room_title,
                 task_type, state, reason, payload_json, created_at, updated_at)
-                VALUES('BGQ-hold','dingtalk','default',84,11,'测试新称','select_session',
+                VALUES('BGQ-hold','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),84,11,'测试新称','select_session',
                        'DEGRADED_UNSUPPORTED','waiting_incoming_body_evidence',?,?,?)""",
                 (json.dumps({'source_key': 'session:43:70', 'unread_before': 1}), t0, t0))
         ops.reconcile_stale_background_tasks(db)
@@ -731,7 +733,7 @@ class TestP101HistoryAndP102PopupAndP106Disk(unittest.TestCase):
         self.assertTrue((root / 'worker.log.1').is_file())
 
         # Code build version bumped cleanly to 4058
-        self.assertEqual(bv.CODE_BUILD_VERSION, '4059')
+        self.assertTrue(str(bv.CODE_BUILD_VERSION).isdigit() and int(bv.CODE_BUILD_VERSION) >= 4059)
 
     def test_p002_version_consistency_mismatch_detection(self):
         import deploy_formal_app as dfa
@@ -745,7 +747,7 @@ class TestP101HistoryAndP102PopupAndP106Disk(unittest.TestCase):
         exe.write_bytes(b'NEW_BINARY_4050')
         with (bundle / 'Contents' / 'Info.plist').open('wb') as f:
             plistlib.dump({
-                'CFBundleShortVersionString': '4.0',
+                'CFBundleShortVersionString': str(getattr(bv, 'PRODUCT_VERSION', '4.1')),
                 'CFBundleVersion': bv.CODE_BUILD_VERSION,
                 'CFBundleIdentifier': 'app.replypilot.desktop',
                 'XJBuildTime': '2026-12-27 01:20',
@@ -1333,7 +1335,7 @@ class TestPhase6Build4053Rework(unittest.TestCase):
                     confirmation_id,platform,account_id,room_id,room_kind,person_id,mode,
                     body_hash,body_len,body_safe_summary,status,use_count,max_uses,
                     confirmed_at_ts,expires_at_ts,consumed_task_id
-                ) VALUES('CONF-test-4053','dingtalk','default',1,'direct',2,'single_test',
+                ) VALUES('CONF-test-4053','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),1,'direct',2,'single_test',
                     ?,?,?,'consumed',1,1,?,?,'task-test-4053')""",
                 (bhash, len(self_body), self_body[:20], time.time(), time.time() + 300),
             )
@@ -1342,7 +1344,7 @@ class TestPhase6Build4053Rework(unittest.TestCase):
                     receipt_id,task_id,confirmation_id,platform,account_id,room_id,room_kind,person_id,
                     reply_kind,body_hash,body_len,body_safe_summary,submitted_at_ts,final_status,
                     platform_message_key,is_simulated,anomaly,needs_manual_check,self_event_id
-                ) VALUES('RCP-test-4053','task-test-4053','CONF-test-4053','dingtalk','default',1,'direct',2,
+                ) VALUES('RCP-test-4053','task-test-4053','CONF-test-4053','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),1,'direct',2,
                     'single_test',?,?,?,?,'CONFIRMED_LOCAL',?,0,0,0,?)""",
                 (bhash, len(self_body), self_body[:20], time.time(), self_mkey, self_ev_id),
             )
@@ -1390,8 +1392,12 @@ class TestPhase6Build4053Rework(unittest.TestCase):
         self.assertEqual(h_min['window_mode_7'], 'window_minimized')
         self.assertFalse(h_min['window_bound'])
         self.assertTrue(h_min['user_typing'])
+        self.assertGreater(h_min['window_probe_ts'], stale_ts)  # genuinely re-probed, not cached
 
         # 2) Live window probe failed -> MUST NOT fabricate fresh window_probe_ts!
+        # 4077: _LiveAdapter keeps a <0.35s short-TTL per-phase cache; invalidate it
+        # first so this assertion exercises a REAL failing probe (the contract under test).
+        adapter._invalidate_live_caches()
         with patch.object(bsync, 'window_state', return_value={'ok': False, 'state': 'probe_failed'}):
             h_fail = adapter._get_live_health()
         self.assertFalse(h_fail['window_bound'])
@@ -1606,7 +1612,7 @@ class TestPhase6Build4054Rework(unittest.TestCase):
 
         # Case C: group_rules.save_group_rule fails mid-transaction -> BOTH group rule AND GPT consent roll back!
         with self.db:
-            self.db.execute("INSERT INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(99,'dingtalk','default','group','测试群99','confirmed')")
+            self.db.execute("INSERT INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(99,'dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),'group','测试群99','confirmed')")
         with patch.object(gr.RSE, 'save_real_send_policy', side_effect=RuntimeError('injected_group_fail')):
             with self.assertRaises(RuntimeError):
                 gr.save_group_rule(self.db, 99, 'at_auto')
@@ -1797,7 +1803,7 @@ class TestPhase6Build4054Rework(unittest.TestCase):
                     receipt_id,task_id,confirmation_id,platform,account_id,room_id,room_kind,person_id,
                     trigger_event_ids_json,reply_kind,is_simulated,body_hash,body_len,body_safe_summary,
                     submitted_at_ts,final_status,self_event_id)
-                   VALUES('RCP-race-12','ack-1-11','CONF-race-12','dingtalk','default',1,'direct',2,
+                   VALUES('RCP-race-12','ack-1-11','CONF-race-12','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),1,'direct',2,
                           '[11]','scoped_ack',0,?,7,'在的，想聊什么呀？',?,'SUBMITTING',NULL)""",
                 (bhash, now - 6),
             )
@@ -1901,7 +1907,7 @@ class TestPhase6Build4054Rework(unittest.TestCase):
         })
         # Create an origin room (room 99) and an unread target room (room 1) with an open sync task/batch
         with self.db:
-            self.db.execute("INSERT INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(99,'dingtalk','default','direct','原办公会话','confirmed')")
+            self.db.execute("INSERT INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(99,'dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),'direct','原办公会话','confirmed')")
             self.db.execute("INSERT INTO identities(id,room,label,person,sender_type,confidence) VALUES(901,99,'我',1,'self','confirmed')")
             self.db.execute("INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(900,99,901,'self','原会话锚点',1,'snapshot','k-orig-900',0)")
             self.db.execute(
@@ -2287,7 +2293,7 @@ class TestPhase6Build4056AuditFixes(unittest.TestCase):
 
         # 6) Group chat MUST NEVER inject private contact role guidance!
         with self.db:
-            self.db.execute("INSERT INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(77,'dingtalk','default','group','测试工作群','confirmed')")
+            self.db.execute("INSERT INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(77,'dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),'group','测试工作群','confirmed')")
             self.db.execute("INSERT INTO identities(id,room,label,person,sender_type,confidence) VALUES(770,77,'测试联系人甲',2,'other','confirmed')")
             self.db.execute("INSERT INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(771,77,770,'other','@我 在吗',1,'snapshot','k-771',0)")
         b_grp = ai.build_unified_context(self.db, 77, context_mode='latest_batch', selected_event_ids=[771])
@@ -2548,6 +2554,7 @@ class TestPhase6Build4057ConcurrencyAndScheduling(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             dbp = Path(td) / 't02_pool20.sqlite3'
             con = sqlite3.connect(str(dbp), timeout=5)
+            con.execute('PRAGMA journal_mode=WAL')
             inbox.install(con)
             now = time.time()
             # Enqueue 20 distinct contacts/rooms across waves while repeatedly calling start_worker!
@@ -2635,7 +2642,7 @@ class TestPhase6Build4057ConcurrencyAndScheduling(unittest.TestCase):
         with self.db:
             for i in range(200, 215):
                 self.db.execute(
-                    "INSERT OR IGNORE INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(?,'dingtalk','default','direct',?,'confirmed')",
+                    "INSERT OR IGNORE INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(?,'dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),'direct',?,'confirmed')",
                     (i, f'无效联系人{i}'),
                 )
                 self.db.execute(
@@ -2886,7 +2893,7 @@ class TestPhase6Build4057ConcurrencyAndScheduling(unittest.TestCase):
             'read_state_warning_acked': True, 'auto_restore_origin': True, 'paused': False,
         })
         with self.db:
-            self.db.execute("INSERT OR IGNORE INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(99,'dingtalk','default','direct','原办公会话','confirmed')")
+            self.db.execute("INSERT OR IGNORE INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(99,'dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),'direct','原办公会话','confirmed')")
             self.db.execute("INSERT OR IGNORE INTO identities(id,room,label,person,sender_type,confidence) VALUES(901,99,'我',1,'self','confirmed')")
             self.db.execute("INSERT OR IGNORE INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(900,99,901,'self','原锚点',1,'snapshot','k-orig-4057',0)")
             # Ensure room 2 has a verified baseline event (id=60) just like room 1 (id=4)
@@ -3528,7 +3535,7 @@ class TestPhase6Build4059FinalP0(unittest.TestCase):
         # Reproduce exact Room 18 legacy state: exhausted failed batch (attempt_count=5 == max_retries=5)
         # whose last_error was `select_error_TimeoutExpired` / `target_row_not_visible_in_sidebar`!
         with self.db:
-            self.db.execute("INSERT INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(18,'dingtalk','default','direct','演示应用助手','inferred')")
+            self.db.execute("INSERT INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(18,'dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),'direct','演示应用助手','inferred')")
             self.db.execute(
                 "INSERT INTO session_sync_tasks(id,source,room_id,room_hash,title,unread,preview_hash,preview_text,task_state,awaiting_new_event,priority) "
                 "VALUES(9,'session_list',18,'h-room-18','演示应用助手',0,'ph-18','演示功能月报','waiting_recheck',1,0)"
@@ -3610,7 +3617,7 @@ class TestPhase6Build4059FinalP0(unittest.TestCase):
         _as.ensure_tables(self.db)
         _rh._ensure_handoff_table(self.db)
         with self.db:
-            self.db.execute("INSERT OR IGNORE INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(2,'dingtalk','default','direct','测试联系人乙','confirmed')")
+            self.db.execute("INSERT OR IGNORE INTO conversations(id,platform,account_id,kind,title,identity_status) VALUES(2,'dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),'direct','测试联系人乙','confirmed')")
             self.db.execute("INSERT OR IGNORE INTO events(id,room,author,direction,body,position,source,message_key,eligible) VALUES(61,2,21,'other','请确认5000元报价',9,'snapshot','k-4059-61',0)")
             self.db.execute("INSERT OR REPLACE INTO inbox_review(tail,room,reason,opened,handled) VALUES(61,2,'risk',?,NULL)", (self.now,))
             review_body = '收到，5000元报价我先核对一下再回您'

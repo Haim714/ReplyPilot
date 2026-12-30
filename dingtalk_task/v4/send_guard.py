@@ -16,11 +16,17 @@ import decision_engine as DE
 import reply_policy as RP
 
 
-def compute_live_context_digest(db, room_id, trigger_event_ids, *, room_kind='', platform='dingtalk', account_id='default'):
+def _sg_acct(db, explicit=None):
+    import account_guard as _ag
+    return _ag.resolve_db_account_id(db, explicit, allow_legacy_default=False)
+
+
+def compute_live_context_digest(db, room_id, trigger_event_ids, *, room_kind='', platform='dingtalk', account_id=None):
     """P0-04 (Build 4028): Deterministic fingerprint over the ACTUAL live included context messages
     (event_id, room, position, direction, author, person, body_hash), revisions count, and resolved
     context scope (`context_mode`, `allow_cross_room`). Any edit, deletion, exclusion, or backfill
     altering the context immediately produces a different `cv2:...` digest!"""
+    account_id = _sg_acct(db, account_id)
     rid = int(room_id)
     eids = sorted({int(x) for x in (trigger_event_ids or [])})
     if not eids:
@@ -122,7 +128,7 @@ def check_bot_and_loop_guard(db, *, room_id, person_id=None, speaker_label='', s
     return {'blocked': False, 'code': None, 'reason_zh': ''}
 
 
-def check_persistent_rate_limits(db, *, room_id, room_kind='direct', platform='dingtalk', account_id='default', now_ts=None):
+def check_persistent_rate_limits(db, *, room_id, room_kind='direct', platform='dingtalk', account_id=None, now_ts=None):
     """P0-14: Persistent DB-backed rate limits surviving restarts (NEVER reset by restart!).
     Checks:
       - Same room min interval (default 60s)
@@ -130,6 +136,7 @@ def check_persistent_rate_limits(db, *, room_id, room_kind='direct', platform='d
       - Single group 10m max (default 2)
       - Global hourly max (default 20)
       - Global daily max (default 100)"""
+    account_id = _sg_acct(db, account_id)
     ts = float(now_ts if now_ts is not None else time.time())
     gpol = RP.get_global_execution_policy(db, platform=platform, account_id=account_id)
     rl = gpol.get('rate_limits') or {}
@@ -245,7 +252,7 @@ def run_preflight_revalidation(
     pid = task.get('person_id')
     sp_aid = task.get('speaker_identity_id')
     plat = str(task.get('platform') or 'dingtalk')
-    acct = str(task.get('account_id') or 'default')
+    acct = _sg_acct(db, task.get('account_id'))
     trig_ids = [int(x) for x in (task.get('trigger_event_ids') or [])]
 
     # ── Pillar 3a: Global Emergency Stop & Manual Takeover (checked FIRST!) ──
@@ -295,7 +302,7 @@ def run_preflight_revalidation(
         rk = 'unknown'
     else:
         rk = str(c_row[2] or 'unknown')
-        if str(c_row[3] or 'dingtalk') != plat or str(c_row[4] or 'default') != acct:
+        if str(c_row[3] or 'dingtalk') != plat or str(c_row[4] or '') != acct:
             _fail('identity', 'room_platform_account_mismatch', 'CANCELLED', '会话归属平台或账号已变化')
         if str(c_row[5] or '') in ('conflict', 'unconfirmed'):
             _fail('identity', 'room_homonymous_conflict', 'BLOCKED', '会话存在同名冲突或未核实身份，禁止自动发送')
@@ -491,7 +498,7 @@ def run_preflight_revalidation(
 
 def run_db_transactional_revalidation(
     db, task, *, draft_body='', expected_draft_hash='', expected_draft_safe='',
-    expected_draft_version='', platform='dingtalk', account_id='default', now_ts=None,
+    expected_draft_version='', platform='dingtalk', account_id=None, now_ts=None,
 ):
     """P0-01 (Build 4029): Complete, strictly database-resident re-verification designed to run
     INSIDE `_atomic_claim_for_submit()`'s SINGLE `BEGIN IMMEDIATE` write lock (ZERO network calls,
@@ -524,7 +531,7 @@ def run_db_transactional_revalidation(
     pid = task.get('person_id')
     sp_aid = task.get('speaker_identity_id')
     plat = str(platform or task.get('platform') or 'dingtalk')
-    acct = str(account_id or task.get('account_id') or 'default')
+    acct = _sg_acct(db, account_id or task.get('account_id'))
     trig_ids = [int(x) for x in (task.get('trigger_event_ids') or [])]
 
     # 1) Global emergency stop & manual takeover (inside write lock)
@@ -555,7 +562,7 @@ def run_db_transactional_revalidation(
         rk = str(task.get('room_kind') or 'unknown')
     else:
         rk = str(c_row[2] or 'unknown')
-        if str(c_row[3] or 'dingtalk') != plat or str(c_row[4] or 'default') != acct:
+        if str(c_row[3] or 'dingtalk') != plat or str(c_row[4] or '') != acct:
             _fail('identity', 'room_platform_account_mismatch', 'BLOCKED', '会话归属平台或账号已变化，禁止提交')
         if str(c_row[5] or '') in ('conflict', 'unconfirmed'):
             _fail('identity', 'room_homonymous_conflict', 'BLOCKED', '会话存在同名冲突或未核实身份，禁止提交')

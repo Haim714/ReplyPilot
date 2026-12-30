@@ -17,14 +17,15 @@ import re
 import sqlite3
 import sys
 from datetime import datetime
-import config as rp_config
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import config as _cfg
+
 DEFAULT_PLATFORM = 'dingtalk'
-DEFAULT_ACCOUNT = 'default'
+DEFAULT_ACCOUNT = None
 SCHEMA_VERSION = '3.2.2'
-AVATAR_CACHE_DIR = rp_config.DB_ROOT / 'avatar_cache'
+AVATAR_CACHE_DIR = _cfg.avatar_cache_dir(create=False)
 
 RELATION_TYPES = (
     '本人',
@@ -142,6 +143,11 @@ def _is_query_only(db):
         return False
 
 
+def _contacts_acct(db, explicit=None):
+    import account_guard as _ag
+    return _ag.resolve_db_account_id(db, explicit, allow_legacy_default=False)
+
+
 def install(db, platform=DEFAULT_PLATFORM, account_id=DEFAULT_ACCOUNT, force=False):
     """Idempotently install Phase 3 contact tables, additive columns, and refreshed views.
 
@@ -158,11 +164,16 @@ def install(db, platform=DEFAULT_PLATFORM, account_id=DEFAULT_ACCOUNT, force=Fal
         if _is_query_only(db):
             # Read-only connection: never attempt DDL/DML writes
             return
+    eff_acct = ''
+    try:
+        eff_acct = _contacts_acct(db, account_id)
+    except Exception:
+        eff_acct = str(account_id or '')
     adds = (
         ('conversations', 'platform', f"TEXT NOT NULL DEFAULT '{platform}'"),
-        ('conversations', 'account_id', f"TEXT NOT NULL DEFAULT '{account_id}'"),
+        ('conversations', 'account_id', f"TEXT NOT NULL DEFAULT '{eff_acct}'"),
         ('people', 'platform', f"TEXT NOT NULL DEFAULT '{platform}'"),
-        ('people', 'account_id', f"TEXT NOT NULL DEFAULT '{account_id}'"),
+        ('people', 'account_id', f"TEXT NOT NULL DEFAULT '{eff_acct}'"),
         ('people', 'stable_user_id', 'TEXT'),
         ('people', 'display_name', 'TEXT'),
         ('people', 'identity_status', "TEXT NOT NULL DEFAULT 'unverified'"),
@@ -579,6 +590,7 @@ def resolve_or_create_person(
     never merges excluded pairs, and logs Level C candidates without auto-merging.
     """
     install(db, platform=platform, account_id=account_id)
+    account_id = _contacts_acct(db, account_id)
     base = normalize_name(label)
     if sender_type == 'self':
         row = db.execute(
@@ -588,14 +600,14 @@ def resolve_or_create_person(
         if not row:
             pid = db.execute(
                 "insert into people(name,display_name,stable_id,kind,source,platform,account_id,identity_status,confidence) values('我','我',?,'self','runtime',?,?,'self',1.0)",
-                (f'self:{platform}:{account_id}' if (platform != DEFAULT_PLATFORM or account_id != DEFAULT_ACCOUNT) else 'self', platform, account_id),
+                (f'self:{platform}:{account_id}' if (platform != DEFAULT_PLATFORM or account_id) else 'self', platform, account_id),
             ).lastrowid
             db.execute("insert or ignore into contact_profiles(person_id,relation_type,relation_source) values(?,'本人','collected')", (pid,))
             return pid, 'A_stable_id', 'self_account', 1.0
         return row[0], 'A_stable_id', 'self_account', 1.0
 
     if sender_type == 'bot':
-        sid = f'bot:{platform}:{account_id}:{base}' if (platform != DEFAULT_PLATFORM or account_id != DEFAULT_ACCOUNT) else f'bot:{base}'
+        sid = f'bot:{platform}:{account_id}:{base}' if (platform != DEFAULT_PLATFORM or account_id) else f'bot:{base}'
         row = db.execute(
             "select id from people where kind='bot' and platform=? and account_id=? and (stable_id=? or name=?) order by id limit 1",
             (platform, account_id, sid, base),
@@ -689,7 +701,7 @@ def resolve_or_create_person(
             return pid, 'B_name_avatar', f'name_and_avatar:{base}:{clean_av}', 0.88
 
     # === Create new person scoped to (platform, account_id) ===
-    scope_prefix = '' if (platform == DEFAULT_PLATFORM and account_id == DEFAULT_ACCOUNT) else f'{platform}:{account_id}:'
+    scope_prefix = '' if (platform == DEFAULT_PLATFORM and not account_id) else f'{platform}:{account_id}:'
     if clean_uid:
         sid = f'{scope_prefix}uid:{clean_uid}'
         src = 'stable_user_id'
@@ -2850,20 +2862,7 @@ def flag_event_review(db, event_id, kind='manual_review', reason='user_flagged_i
 
 
 def _open_db(path, read_only=False):
-    if read_only:
-        db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=3)
-        db.execute('pragma query_only=ON')
-        db.execute('pragma busy_timeout=3000')
-        return db
-    db = sqlite3.connect(str(path), timeout=5)
-    db.execute('pragma foreign_keys=ON')
-    db.execute('pragma busy_timeout=5000')
-    try:
-        db.execute('pragma journal_mode=WAL')
-        db.execute('pragma synchronous=NORMAL')
-    except sqlite3.Error:
-        pass
-    return db
+    return _cfg.open_unified_db(path, readonly=read_only, timeout=(3.0 if read_only else 5.0))
 
 
 def main():
@@ -2965,6 +2964,34 @@ def main():
     args = ap.parse_args()
     ro_cmds = {'list', 'detail', 'ops', 'unassigned', 'contact-timeline', 'rooms', 'room-timeline', 'panel-state'}
     use_ro = (args.cmd in ro_cmds) or (args.cmd == 'my-org' and args.org_val is None)
+    # P1 #6: Enforce multi-account read-only archive / unverified write protection on mutating CLI ops!
+    if not use_ro:
+        try:
+            import account_guard as _aguard
+            import account_registry as _areg
+            import account_storage as _astor
+            _dbp = Path(args.db).resolve()
+            _probe = _open_db(args.db, read_only=True)
+            try:
+                _has_meta = _probe.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_db_metadata'"
+                ).fetchone()
+                if _has_meta:
+                    _mrow = _probe.execute(
+                        'SELECT account_uuid, coalesce(readonly_archive, 0) FROM account_db_metadata WHERE id=1'
+                    ).fetchone()
+                    if _mrow and _areg.is_valid_account_uuid(_mrow[0]):
+                        _auid = str(_mrow[0]).strip().lower()
+                        _db_meta = {'readonly_archive': bool(_mrow[1])}
+                        _root = _astor._infer_base_root_for_db(_dbp)
+                        _rec = _areg.get_account(_auid, base_root=_root) if _root else None
+                        _aguard.assert_write_permitted(_rec, db_meta=_db_meta, allow_during_global_stop=False, base_root=_root)
+            finally:
+                _probe.close()
+        except Exception as _wexc:
+            if type(_wexc).__name__ in ('AccountReadOnlyError', 'AccountNotOperableError', 'AccountOwnershipMismatchError'):
+                print(json.dumps({'ok': False, 'error_code': type(_wexc).__name__, 'error': str(_wexc)}, ensure_ascii=False))
+                sys.exit(1)
     # Only use strict read-only open when schema is already at SCHEMA_VERSION
     db = None
     if use_ro:

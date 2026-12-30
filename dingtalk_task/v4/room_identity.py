@@ -25,7 +25,12 @@ import sqlite3
 import uuid
 
 DEFAULT_PLATFORM = 'dingtalk'
-DEFAULT_ACCOUNT = 'default'
+DEFAULT_ACCOUNT = None
+
+
+def _ri_acct(db, explicit=None):
+    import account_guard as _ag
+    return _ag.resolve_db_account_id(db, explicit, allow_legacy_default=False)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS conversation_conflicts(
@@ -569,7 +574,7 @@ def resolve_conversation_identity(db, title, rows, evidence=None, room_meta=None
     """
     install(db)
     platform = str(platform or DEFAULT_PLATFORM).strip() or DEFAULT_PLATFORM
-    account_id = str(account_id or DEFAULT_ACCOUNT).strip() or DEFAULT_ACCOUNT
+    account_id = _ri_acct(db, account_id)
     raw_title = str(title or '').strip()
     features = _extract_incoming_features(raw_title, rows, evidence=evidence, room_meta=room_meta)
 
@@ -732,7 +737,7 @@ def preview_resolve_conversation_identity(db, title, rows, evidence=None, room_m
       }
     """
     platform = str(platform or DEFAULT_PLATFORM).strip() or DEFAULT_PLATFORM
-    account_id = str(account_id or DEFAULT_ACCOUNT).strip() or DEFAULT_ACCOUNT
+    account_id = _ri_acct(db, account_id)
     raw_title = str(title or '').strip()
     features = _extract_incoming_features(raw_title, rows, evidence=evidence, room_meta=room_meta)
 
@@ -851,7 +856,7 @@ def quarantine_unconfirmed_capture(db, title, rows, evidence=None, room_meta=Non
     """P0-06: Safely quarantine an unconfirmed capture into `conversation_conflicts` with ZERO formal event writes."""
     install(db)
     platform = str(platform or DEFAULT_PLATFORM).strip() or DEFAULT_PLATFORM
-    account_id = str(account_id or DEFAULT_ACCOUNT).strip() or DEFAULT_ACCOUNT
+    account_id = _ri_acct(db, account_id)
     raw_title = str(title or '').strip() or '(未核实会话)'
     features = _extract_incoming_features(raw_title, rows, evidence=evidence, room_meta=room_meta)
     return _quarantine_conflict(

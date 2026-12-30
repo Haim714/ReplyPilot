@@ -77,9 +77,11 @@ def _review(db,roles,edit=None):
     selected=edit['person'] if edit else None
     if edit and (edit.get('role') not in rp.CONTACT_ROLES or type(selected)!=int or selected<=1):raise ValueError('请选择联系人和分类')
     records=[];labels={};seen=False
+    import account_guard as _ag
+    _acct = _ag.resolve_db_account_id(db)
     for person,name in db.execute('''SELECT p.id,coalesce(cp.remark_name,p.display_name,p.name,'未命名')
             FROM people p LEFT JOIN contact_profiles cp ON cp.person_id=p.id
-            WHERE p.id!=1 AND p.platform='dingtalk' AND p.account_id='default' ORDER BY p.id'''):
+            WHERE p.id!=1 AND p.platform='dingtalk' AND p.account_id=? ORDER BY p.id''', (_acct,)):
         cp=rp.get_contact_execution_policy(db,person)
         changing=person==selected
         if changing:

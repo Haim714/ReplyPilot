@@ -50,7 +50,7 @@ class PassiveInbox(unittest.TestCase):
         ops.update_background_policy(self.db, dict(background_mode='zero_interference',
             allow_change_unread=True, allow_move_mouse=True, allow_activate_dingtalk=True))
         self.h = t.h
-        self.h.update(account_id='default',account_verified=True,chat_window_count=1)
+        self.h.update(account_id=t._test_account_uuid,account_verified=True,chat_window_count=1)
 
     def tearDown(self):
         self.assertEqual(self.t.sequence, [self.t.origin])
@@ -920,7 +920,7 @@ class PassiveInbox(unittest.TestCase):
         for change in ("lease_owner='worker'", "lease_owner='',payload_json=json_set(payload_json,'$.batch_id',456)"):
             with self.db:
                 self.db.execute('UPDATE background_task_queue SET '+change)
-            self.assertEqual(ops.refresh_session_bursts(self.db,'dingtalk','default',111),0)
+            self.assertEqual(ops.refresh_session_bursts(self.db,'dingtalk',self.t._test_account_uuid,111),0)
             self.assertEqual(self.task()[2]['unread_before'],1)
 
     def test_banner_before_grant_cannot_authorize_delayed_open(self):

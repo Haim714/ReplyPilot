@@ -44,10 +44,12 @@ def bind_group_badge(db, rid, ids):
         return None
     if not db.execute("SELECT 1 FROM conversations WHERE id=? AND kind='group' AND identity_status IN ('confirmed','inferred')",(rid,)).fetchone():
         return None
+    import account_guard as _ag
+    acct = _ag.resolve_db_account_id(db)
     rows=db.execute('''SELECT m.id,m.preview_text,e.body,i.label,p.id,m.status,m.matched_event_id,
               e.position,b.baseline_position,b.baseline_event_id,m.detected_at,unixepoch(e.captured_at)
         FROM multichannel_candidates m JOIN context_events e ON e.room=m.room_id AND e.id=?
-        JOIN conversations c ON c.id=e.room AND c.kind='group' AND c.platform='dingtalk' AND c.account_id='default'
+        JOIN conversations c ON c.id=e.room AND c.kind='group' AND c.platform='dingtalk' AND c.account_id=?
         JOIN identities i ON i.id=e.author AND i.room=e.room AND i.sender_type='human' AND i.label=m.sender_candidate
         JOIN people p ON p.kind='self' AND p.platform=c.platform AND p.account_id=c.account_id
         JOIN session_sync_batches b ON b.room_id=e.room AND b.baseline_event_id=m.baseline_max_event_id
@@ -73,7 +75,7 @@ def bind_group_badge(db, rid, ids):
           AND NOT EXISTS(SELECT 1 FROM multichannel_candidates x WHERE x.room_id=e.room AND x.id!=m.id
               AND x.channel='session_list' AND (x.matched_event_id=e.id OR (x.unread_hint=1
               AND x.baseline_max_event_id=b.baseline_event_id AND x.baseline_max_position=b.baseline_position)))''',
-        (ids[0],len(ids),rid)).fetchall()
+        (ids[0],acct,len(ids),rid)).fetchall()
     if len(rows)!=1:
         return None
     mid,preview,body,label,owner,status,matched,pos,base_pos,base,observed,captured=rows[0]
@@ -106,11 +108,13 @@ def staged_counts(db):
     """Count observed ordinals, not unread badges, without releasing preview text."""
     if db.execute("SELECT count(*) FROM sqlite_master WHERE name IN ('session_sync_batches','session_sync_tasks','multichannel_candidates')").fetchone()[0]!=3:
         return {}
+    import account_guard as _ag
+    acct = _ag.resolve_db_account_id(db)
     rows=db.execute('''SELECT b.id,b.expected_incoming_count,count(DISTINCT m.unread_hint),
                 count(DISTINCT CASE WHEN m.is_truncated=1 THEN m.unread_hint END),
                 max(CASE WHEN m.preview_text LIKE '[有人@我] %' OR m.preview_text LIKE '[@我] %' THEN 1 ELSE 0 END)
         FROM session_sync_batches b JOIN session_sync_tasks s ON s.id=b.task_id AND s.room_id=b.room_id
-        JOIN conversations c ON c.id=b.room_id AND c.platform='dingtalk' AND c.account_id='default'
+        JOIN conversations c ON c.id=b.room_id AND c.platform='dingtalk' AND c.account_id=?
         LEFT JOIN multichannel_candidates m ON m.room_id=b.room_id AND m.channel='session_list'
           AND m.platform=c.platform AND m.baseline_max_event_id=b.baseline_event_id
           AND m.baseline_max_position=b.baseline_position AND m.status='WAITING_FULL_BODY'
@@ -119,7 +123,7 @@ def staged_counts(db):
           AND json_extract(m.source_evidences_json,'$[0].source_key') LIKE 'session:'||s.id||':%'
         WHERE s.source='session_list' AND s.awaiting_new_event=1 AND b.history_isolated=0
           AND b.superseded_by_batch_id IS NULL AND b.integrity_status!='complete_verified'
-          AND b.expected_incoming_count>0 AND b.verified_incoming_count=0 GROUP BY b.id''').fetchall()
+          AND b.expected_incoming_count>0 AND b.verified_incoming_count=0 GROUP BY b.id''', (acct,)).fetchall()
     return dict(batches=len(rows),observed=sum(r[2] for r in rows),missing=sum(r[1]-r[2] for r in rows),
                 truncated=sum(r[3] for r in rows),mention_alerts=sum(r[4] for r in rows))
 

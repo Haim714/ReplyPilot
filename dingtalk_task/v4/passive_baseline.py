@@ -11,10 +11,10 @@ import scoped_reply
 from sync import digest_rows
 
 
-def _window(h, scope):
+def _window(h, scope, expected_acct):
     return (h.get('active_room_id') == scope[0] and h.get('draft_access') == 'ready'
             and h.get('window_mode_7') in scoped_reply.BG_MODES and h.get('window_number')
-            and h.get('account_id') == 'default' and h.get('chat_window_count') == 1
+            and h.get('account_id') == expected_acct and h.get('chat_window_count') == 1
             and all(h.get(k) for k in ('session_verified', 'live_account_verified', 'window_bound',
                                        'bottom_evidence_trusted', 'storage_ok', 'dingtalk_pid'))
             and not any(h.get(k) for k in ('in_history_browse_mode', 'auto_sync_paused',
@@ -24,8 +24,9 @@ def _window(h, scope):
 
 
 def _prior(db, scope, h):
+    import account_guard as _ag
     rid,person,grant,_,expiry = scope
-    if (not _window(h, scope) or time.time() >= expiry or listener_service.STOP.exists()
+    if (not _window(h, scope, _ag.resolve_db_account_id(db)) or time.time() >= expiry or listener_service.STOP.exists()
             or draft_session.binding(db) != scope or not scoped_reply.inbox.complete(db,rid)):
         return None
     pin = scoped_reply._pin(db,rid,person,grant,scoped_reply.executor.get_real_send_policy(db))
@@ -134,7 +135,7 @@ def capture(db, scope, reader):
 
 if __name__ == '__main__':
     import background_sync as reader
-    db = sqlite3.connect(config.db_path().as_uri()+'?mode=rw',uri=True,timeout=1)
+    db = config.open_unified_db(config.db_path(), readonly=False, timeout=1.0)
     try:
         scope = draft_session.binding(db)
         h = listener_service.read_health()

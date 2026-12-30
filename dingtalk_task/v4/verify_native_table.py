@@ -7,7 +7,9 @@ import background_sync as bg
 
 class NativeTable(unittest.TestCase):
     def setUp(self):
+        import test_account_fixture as _taf
         self.db=sqlite3.connect(':memory:')
+        _taf.stamp_test_db(self.db, _taf.TEST_ACCOUNT_UUID)
         self.addCleanup(self.db.close)
         self.db.executescript("create table conversations(id,title);insert into conversations values(7,'test');create table context_events(id integer primary key,room,position,direction,body);")
         self.rows=[[None,'other','','aaa',None],[None,'self','','bbb',None],[None,'other','','ccc',None]]
@@ -32,7 +34,19 @@ class NativeTable(unittest.TestCase):
             self.assertIn('--native-readonly',mock.call_args.args[0])
 
     def test_native_account_and_room_guard(self):
-        self.db.executescript("create table sync_state(key text primary key,value);alter table conversations add column kind;alter table conversations add column platform;alter table conversations add column account_id;update conversations set kind='direct',platform='dingtalk',account_id='default';")
+        import tempfile, test_account_fixture as taf
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        aenv = taf.IsolatedAccountEnv(td.name + '/acct_root')
+        self.addCleanup(aenv.cleanup)
+        taf.stamp_test_db(self.db, aenv.account_uuid, aenv.storage_uuid)
+        self.db.executescript(
+            f"create table sync_state(key text primary key,value);"
+            f"alter table conversations add column kind;"
+            f"alter table conversations add column platform;"
+            f"alter table conversations add column account_id;"
+            f"update conversations set kind='direct',platform='dingtalk',account_id='{aenv.account_uuid}';"
+        )
         page=('test',self.rows)
         self.assertIsNone(bg.native_history_guard(self.db,page,12))
         bg.confirm_account_binding(self.db,dingtalk_pid=12)

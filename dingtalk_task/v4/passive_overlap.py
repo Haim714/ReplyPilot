@@ -20,6 +20,8 @@ def read_overlap(keys):
 
 
 def _boundary(db,rid,title,rows):
+    import account_guard as _ag
+    acct = _ag.resolve_db_account_id(db)
     pending=db.execute('SELECT batch,status,reason FROM pending_work WHERE room=?',(rid,)).fetchall()
     if (len(pending)!=1 or tuple(pending[0][1:])!=('waiting_anchor','no_unique_historical_overlap')
             or json.loads(pending[0][0])!=rows):
@@ -29,7 +31,7 @@ def _boundary(db,rid,title,rows):
         JOIN session_sync_tasks s ON s.id=b.task_id AND s.room_id=c.id AND s.source='session_list'
         JOIN context_events a ON a.id=b.baseline_event_id AND a.room=c.id
           AND a.message_key=b.baseline_message_key AND a.position=b.baseline_position
-        WHERE c.id=? AND c.title=? AND c.kind IN ('direct','group') AND c.platform='dingtalk' AND c.account_id='default'
+        WHERE c.id=? AND c.title=? AND c.kind IN ('direct','group') AND c.platform='dingtalk' AND c.account_id=?
           AND c.identity_status IN ('confirmed','inferred') AND b.history_isolated=0
           AND b.superseded_by_batch_id IS NULL AND b.integrity_status!='complete_verified'
           AND b.expected_incoming_count=b.peak_unread_count AND b.expected_incoming_count>0
@@ -39,7 +41,7 @@ def _boundary(db,rid,title,rows):
           AND NOT EXISTS (SELECT 1 FROM sync_gaps g WHERE g.room=c.id AND g.state!='resolved'
               AND (g.last_trusted_event_id IS NOT a.id OR g.last_trusted_position IS NOT a.position
                    OR g.last_trusted_key IS NOT a.message_key))''',
-        (rid,title)).fetchall()
+        (rid,title,acct)).fetchall()
     if len(batches)!=1 or not len(rows)<=batches[0][1]<=30 or not batches[0][2]:
         return None
     group=batches[0][5]=='group'
@@ -112,13 +114,14 @@ def _new_keys(db,keys):
 
 
 def try_overlap(store,h,page,metadata,*,scrolling,window_ok):
+    import account_guard as _ag
     db=store.db
     rid=h.get('active_room_id')
     title,rows=page
     cursor=metadata.get('scroll_cursor')
     h.pop('passive_overlap_block',None)
     if (not rid or not h.get('storage_ok') or not h.get('session_verified') or not h.get('live_account_verified')
-            or not h.get('account_verified') or h.get('account_id')!='default'
+            or not h.get('account_verified') or h.get('account_id')!=_ag.resolve_db_account_id(db)
             or h.get('user_typing') or h.get('ime_composing') or h.get('auto_sync_paused')
             or not 1<=len(rows)<=30 or (cursor is not None and not 0.92<=cursor<=1)
             or any(not isinstance(r,list) or len(r)!=5 or not isinstance(r[0],str) or not r[0]

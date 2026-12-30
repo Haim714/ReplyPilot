@@ -10,9 +10,18 @@ import verify_phase5_r1 as fixture
 
 class Scoped(unittest.TestCase):
     def setUp(self):
+        import test_account_fixture as taf
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
-        db, self.path = fixture._make_db(td.name, 'ack.sqlite')
+        self._acct_env = taf.IsolatedAccountEnv(td.name + '/acct_root')
+        self.addCleanup(self._acct_env.cleanup)
+        self._test_account_uuid = self._acct_env.account_uuid
+        db, self.path = fixture._make_db(
+            str(self._acct_env.db_path.parent),
+            self._acct_env.db_path.name,
+            account_uuid=self._acct_env.account_uuid,
+            storage_uuid=self._acct_env.storage_uuid,
+        )
         self.db = db
         self.addCleanup(db.close)
         self.adapter = ack.adapters.SimulationAdapter(db=db, active_room_id=1)
@@ -40,7 +49,7 @@ class Scoped(unittest.TestCase):
                 (ack.ai._compute_events_digest(db, [2]),))
             db.execute("INSERT INTO ai_cost_usage(request_key,room_id,person_id,day_str,month_str) VALUES('fixture',1,2,'x','x')")
             db.execute("INSERT INTO inbox_draft_jobs VALUES(2,1,'[2]','current',?,'draft_ready',1,'1',0,?)",(time.time(),epoch))
-        self.h = dict(active_room_id=1, account_id='default', window_bound=True, session_verified=True,
+        self.h = dict(active_room_id=1, account_id=self._test_account_uuid, window_bound=True, session_verified=True,
             live_account_verified=True, storage_ok=True, bottom_evidence_trusted=True, window_number=101,
             dingtalk_pid=9001, chat_window_count=1, _live_account_read_at=time.time(), user_typing=False,
             ime_composing=False, latest_db_event_id=2, visible_tail_event_id=2, window_mode_7='background_visible')
@@ -167,9 +176,9 @@ class Scoped(unittest.TestCase):
         with db:
             db.execute("UPDATE real_send_authorizations SET status='consumed',use_count=1,consumed_task_id='test'")
             db.execute('''INSERT INTO real_send_receipts(receipt_id,task_id,confirmation_id,room_id,person_id,
-                body_hash,reply_kind,final_status,platform_message_key,self_event_id,is_simulated)
-                VALUES('fixture','test',?,1,2,?,'single_test','CONFIRMED_LOCAL','mk_1_1',1,0)''',
-                (proof['confirmation_id'],proof['body_hash']))
+                account_id,body_hash,reply_kind,final_status,platform_message_key,self_event_id,is_simulated)
+                VALUES('fixture','test',?,1,2,?,?,'single_test','CONFIRMED_LOCAL','mk_1_1',1,0)''',
+                (proof['confirmation_id'],self._test_account_uuid,proof['body_hash']))
             db.execute("UPDATE conversations SET identity_status='inferred' WHERE id=1")
             db.execute("UPDATE people SET identity_status='unverified',kind='human' WHERE id=2")
         with patch('time.time',return_value=time.time()-3):

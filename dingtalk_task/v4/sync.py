@@ -158,7 +158,7 @@ def is_time_divider_row(row, ev=None, has_explicit_time=False):
     if has_explicit_time and direction in ('self', 'other'):
         return False
     # 旧式无结构化证据、无 message_key 的快照兼容：
-    # 仅将相对时间（如 '2分钟前'）及复合日期时刻（如 '昨天 20:48'、'7月14日 14:25'）视为旧式时间分隔线；
+    # 仅将相对时间（如 '2分钟前'）及复合日期时刻（如 '昨天 20:48'、'8月26日 15:00'）视为旧式时间分隔线；
     # 真实用户方向发送的裸时刻/裸日期（如 '20:48'、'今天'、'昨天'、'12月20日'）不得仅凭字符串过滤。
     t = str(body or '').strip()
     if not is_time_label(t):
@@ -428,26 +428,118 @@ def _normalize_evidence(ev):
 
 
 class Timeline:
-    def __init__(self, path, platform=contacts.DEFAULT_PLATFORM, account_id=contacts.DEFAULT_ACCOUNT):
+    def __init__(self, path, platform=contacts.DEFAULT_PLATFORM, account_id=contacts.DEFAULT_ACCOUNT, *, readonly=False):
         self.platform=str(platform or contacts.DEFAULT_PLATFORM)
-        self.account_id=str(account_id or contacts.DEFAULT_ACCOUNT)
-        self.db=sqlite3.connect(path)
-        if not self.db.execute("select 1 from sqlite_master where name='events'").fetchone():
-            self.db.executescript(Path(__file__).with_name('schema.sql').read_text())
-        self.db.execute('pragma foreign_keys=on')
-        self.db.execute('create table if not exists pending(room integer, batch text, unique(room,batch))')
-        self.db.execute('create table if not exists snapshots(id integer primary key, room integer not null, digest text not null, batch text not null, source text, status text not null default \'pending\', captured_at text default current_timestamp, last_seen text default current_timestamp, resolved_at text, note text, unique(room,digest))')
-        self.db.execute('create table if not exists revisions(id integer primary key, room integer not null, event_id integer not null, position integer, reason text not null, old_body text, new_body text, old_label text, new_label text, captured_at text default current_timestamp, unique(room,event_id,old_body,new_body,reason))')
-        self.db.commit()
-        self._migrate()
-        with self.db:
-            evidence.install(self.db)
-            contacts.install(self.db, platform=self.platform, account_id=self.account_id)
-            room_identity.install(self.db)
-        self.bottom=None
-        self.last_resolution=None
-        # 重启后先尝试用现有证据合并历史待定位批次
-        with self.db:self.resolve_pending()
+        self.account_id=str(account_id).strip() if account_id is not None else ''
+        self.readonly=bool(readonly)
+        _use_fenced = False
+        try:
+            import account_context as _actx_init
+            import account_registry as _areg_init
+            _cur_init = _actx_init.current_context()
+            if not self.account_id and _cur_init is not None:
+                self.account_id = _cur_init.account_uuid
+            _use_fenced = bool(_areg_init.is_valid_account_uuid(self.account_id) or _cur_init is not None)
+        except ImportError:
+            _actx_init = None
+        if self.readonly:
+            if _use_fenced and _actx_init is not None:
+                self.db=_actx_init.connect_fenced('file:'+str(path)+'?mode=ro',uri=True,timeout=5,readonly=True)
+            else:
+                self.db=sqlite3.connect('file:'+str(path)+'?mode=ro',uri=True,timeout=5)
+                self.db.execute('pragma busy_timeout=5000')
+                self.db.execute('pragma query_only=on')
+            try:
+                if not self.account_id and self.db.execute("select 1 from sqlite_master where type='table' and name='account_db_metadata'").fetchone():
+                    _mr = self.db.execute("select account_uuid from account_db_metadata where id=1").fetchone()
+                    if _mr and _mr[0]:
+                        self.account_id = str(_mr[0]).strip().lower()
+            except sqlite3.Error:
+                pass
+            self.bottom=None
+            self.last_resolution=None
+        else:
+            # Probe existing isolated DB metadata read-only before writable open
+            if str(path) != ':memory:' and Path(path).is_file():
+                try:
+                    import account_guard as _ag_chk
+                    import account_storage as _as_chk
+                    _pr = _as_chk._open_fenced_ro(Path(path), timeout=2.0)
+                    try:
+                        if _pr.execute("select 1 from sqlite_master where type='table' and name='account_db_metadata'").fetchone():
+                            _mr = _pr.execute("select account_uuid, coalesce(readonly_archive,0) from account_db_metadata where id=1").fetchone()
+                            if _mr and _mr[0]:
+                                _db_auid = str(_mr[0]).strip().lower()
+                                if not self.account_id:
+                                    self.account_id = _db_auid
+                                elif str(self.account_id).strip().lower() != _db_auid:
+                                    raise _ag_chk.AccountOwnershipMismatchError(
+                                        f'Timeline 传入 account_id ({self.account_id}) 与数据库归属账号 ({_db_auid}) 不一致'
+                                    )
+                                if int(_mr[1] or 0) == 1:
+                                    raise _ag_chk.AccountReadOnlyError('当前数据库为只读历史归档，禁止通过 Timeline 写入')
+                    finally:
+                        _pr.close()
+                except _ag_chk.AccountGuardError:
+                    raise
+                except Exception:
+                    pass
+            if _use_fenced and _actx_init is not None:
+                self.db=_actx_init.connect_fenced(str(path),uri=False,timeout=5,readonly=False)
+            else:
+                self.db=sqlite3.connect(path)
+            if not self.account_id:
+                try:
+                    if self.db.execute("select 1 from sqlite_master where type='table' and name='account_db_metadata'").fetchone():
+                        _mr = self.db.execute("select account_uuid from account_db_metadata where id=1").fetchone()
+                        if _mr and _mr[0]:
+                            self.account_id = str(_mr[0]).strip().lower()
+                except sqlite3.Error:
+                    pass
+            if not self.db.execute("select 1 from sqlite_master where name='events'").fetchone():
+                self.db.executescript(Path(__file__).with_name('schema.sql').read_text())
+            self.db.execute('pragma foreign_keys=on')
+            try:
+                import account_registry as _areg_init
+                import account_storage as _astor_init
+                if (
+                    self.account_id
+                    and _areg_init.is_valid_account_uuid(self.account_id)
+                    and not self.db.execute("select 1 from sqlite_master where type='table' and name='account_db_metadata'").fetchone()
+                ):
+                    _astor_init.stamp_db_ownership(
+                        self.db,
+                        self.account_id,
+                        self.account_id,
+                        platform=self.platform,
+                    )
+            except ImportError:
+                pass
+            self.db.execute('create table if not exists pending(room integer, batch text, unique(room,batch))')
+            self.db.execute('create table if not exists snapshots(id integer primary key, room integer not null, digest text not null, batch text not null, source text, status text not null default \'pending\', captured_at text default current_timestamp, last_seen text default current_timestamp, resolved_at text, note text, unique(room,digest))')
+            self.db.execute('create table if not exists revisions(id integer primary key, room integer not null, event_id integer not null, position integer, reason text not null, old_body text, new_body text, old_label text, new_label text, captured_at text default current_timestamp, unique(room,event_id,old_body,new_body,reason))')
+            self.db.commit()
+            self._migrate()
+            with self.db:
+                evidence.install(self.db)
+                contacts.install(self.db, platform=self.platform, account_id=(self.account_id or None))
+                room_identity.install(self.db)
+            self.bottom=None
+            self.last_resolution=None
+            # 重启后先尝试用现有证据合并历史待定位批次
+            with self.db:self.resolve_pending()
+        # P0-03: Register Timeline connections tied to an active account context so switching closes them cleanly.
+        try:
+            import account_context as _actx
+            import account_registry as _areg
+            _cur = _actx.current_context()
+            if _cur is not None:
+                _p_res = Path(path).resolve()
+                _c_res = Path(_cur.db_path).resolve()
+                if _p_res == _c_res or (_areg.is_valid_account_uuid(self.account_id) and self.account_id.lower() == _cur.account_uuid):
+                    _actx.register_connection(self.db, account_uuid=_cur.account_uuid, context_generation=_cur.context_generation)
+        except ImportError:
+            pass
 
     def _has_column(self,table,column):
         return any(r[1]==column for r in self.db.execute('pragma table_info(%s)'%table))
@@ -996,14 +1088,22 @@ class Timeline:
         for i,r in anchors:
             info=parse_time_label(r[3])
             label_hash=hashlib.sha256(str(r[3]).encode()).hexdigest()[:20]
-            # P1-02: Avoid unbounded redundant growth of identical relative-range anchors ("刚刚"/"N分钟前")
+            # P1 #12: Avoid unbounded redundant growth of identical relative-range anchors ("刚刚"/"N分钟前")
             if info.get('precision') == 'relative_range':
                 last_a = self.db.execute(
-                    'select label_hash, resolved_at from time_anchors where room=? order by id desc limit 1',
+                    'select label_hash, resolved_at, page_digest from time_anchors where room=? order by id desc limit 1',
                     (rid,),
                 ).fetchone()
-                if last_a and last_a[0] == label_hash and last_a[1] == info['resolved_at']:
+                if last_a and last_a[0] == label_hash and (last_a[1] == info['resolved_at'] or last_a[2] == digest):
                     continue
+                if last_a and last_a[0] == label_hash and last_a[1] and info['resolved_at']:
+                    try:
+                        t_prev = datetime.datetime.fromisoformat(last_a[1])
+                        t_cur = datetime.datetime.fromisoformat(info['resolved_at'])
+                        if abs((t_cur - t_prev).total_seconds()) <= 120:
+                            continue
+                    except ValueError:
+                        pass
             self.db.execute('insert or ignore into time_anchors(room,page_digest,position_in_page,raw_label,label_hash,resolved_at,time_source,time_precision,detail) values(?,?,?,?,?,?,?,?,?)',
                             (rid,digest,i,str(r[3]),label_hash,info['resolved_at'],info['source'],info['precision'],info['detail']))
         self._update_pending_meta_from_rows(rid,rows)
@@ -1377,6 +1477,51 @@ class Timeline:
                     else:
                         self.db.execute("update events set time_source=case when time_source='unknown' then ? else time_source end, time_precision=case when time_precision='unknown' then 'range' else time_precision end, time_anchor=coalesce(time_anchor,?) where room=? and position>? and time_anchor is null and sent_at is null",(range_src,aid,rid,start_p))
 
+        # P1 #12: Live burst continuity — when DingTalk omits repeating a time divider for new messages
+        # sent within the same short burst (<=600s captured_at delta from the immediately preceding
+        # anchored message in the same room), safely link the preceding range anchor WITHOUT ever
+        # fabricating an exact `sent_at` timestamp!
+        unanchored = self.db.execute(
+            """SELECT e.id, e.position, e.captured_at
+               FROM capture_links l
+               JOIN snapshots s ON s.id=l.snapshot_id
+               JOIN events e ON e.id=l.event_id
+               WHERE s.room=? AND s.digest=? AND e.room=? AND e.position IS NOT NULL
+                 AND e.sent_at IS NULL AND e.time_anchor IS NULL
+               ORDER BY e.position ASC, e.id ASC""",
+            (rid, digest, rid),
+        ).fetchall()
+        for u_eid, u_pos, u_cap in unanchored:
+            prev_ev = self.db.execute(
+                """SELECT e.time_anchor, e.time_source, e.captured_at, ta.time_source, ta.resolved_at
+                   FROM events e
+                   LEFT JOIN time_anchors ta ON ta.id=e.time_anchor
+                   WHERE e.room=? AND e.position IS NOT NULL AND e.position<? AND e.time_anchor IS NOT NULL
+                   ORDER BY e.position DESC, e.id DESC LIMIT 1""",
+                (rid, u_pos),
+            ).fetchone()
+            if not prev_ev or not prev_ev[0] or not prev_ev[4]:
+                continue
+            within_burst = False
+            if u_cap and prev_ev[2]:
+                try:
+                    dt_u = datetime.datetime.fromisoformat(str(u_cap).replace(' ', 'T')[:19])
+                    dt_p = datetime.datetime.fromisoformat(str(prev_ev[2]).replace(' ', 'T')[:19])
+                    within_burst = 0 <= (dt_u - dt_p).total_seconds() <= 600
+                except ValueError:
+                    within_burst = False
+            if within_burst:
+                base_src = str(prev_ev[3] or prev_ev[1] or 'relative_day')
+                range_src = base_src if base_src.endswith('range') else (base_src + 'range')
+                self.db.execute(
+                    """UPDATE events
+                       SET time_source=case when time_source='unknown' then ? else time_source end,
+                           time_precision=case when time_precision='unknown' then 'range' else time_precision end,
+                           time_anchor=coalesce(time_anchor,?)
+                       WHERE id=? AND sent_at IS NULL AND time_anchor IS NULL""",
+                    (range_src, int(prev_ev[0]), int(u_eid)),
+                )
+
     def _fragment_evidence(self,rid,rows,raw):
         # Do not merge by substring. Preserve the original batch for subsequent replay.
         if len(rows)<2 or any(r[1] not in ('self','other') or r[0] or r[4] for r in rows):return False
@@ -1400,7 +1545,7 @@ class Timeline:
             if len(found)==1 and self.db.execute("select 1 from capture_links where event_id=? and method in ('created','observed')",(found[0],)).fetchone():
                 self.db.execute("update pending_meta set reason=? where room=? and batch=?",('possible_split_of_event_'+str(found[0]),rid,raw))
                 return True
-        # 识别拆行或乱序的提及碎片。
+        # 2) 检查 @提及 拆行/乱序碎片（如 ['AI小钉:', '发了', '@'] 对应已捕获事件 '发了@AI小钉'）。
         raw_tokens=[str(r[3] or '').strip() for r in rows if str(r[3] or '').strip()]
         if any('@' in t for t in raw_tokens):
             sig=sorted(_strip_punct(t) for t in raw_tokens if _strip_punct(t))

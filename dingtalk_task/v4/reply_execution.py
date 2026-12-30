@@ -13,6 +13,7 @@ HARD INVARIANTS:
   - All diagnostic exports and health metrics are strictly desensitized (ZERO raw bodies/real names/API keys).
 """
 
+import config as rp_config
 import argparse
 import hashlib
 import json
@@ -22,7 +23,6 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta
-import config as rp_config
 from pathlib import Path
 
 V4_DIR = Path(__file__).resolve().parent
@@ -435,11 +435,17 @@ def _transition_task(db, task_id, to_state, event_code, message_zh, *, expected_
     return latest
 
 
+def _re_acct(db, explicit=None):
+    import account_guard as _ag
+    return _ag.resolve_db_account_id(db, explicit, allow_legacy_default=False)
+
+
 def _atomic_claim_for_submit(
-    db, task_id, *, platform='dingtalk', account_id='default', room_id=None, person_id=None,
+    db, task_id, *, platform='dingtalk', account_id=None, room_id=None, person_id=None,
     draft_body='', expected_draft_hash='', expected_draft_safe='', expected_draft_version='',
     actor='sim_executor', now_ts=None,
 ):
+    account_id = _re_acct(db, account_id)
     """P0-01 (Build 4029): Zero-race atomic submit gate inside a SINGLE `BEGIN IMMEDIATE` write transaction.
     Eliminates the TOCTOU gap between external preflight and submit ownership by re-verifying ALL
     database-resident state (messages, self reply, peer follow-up, pending tail, live cv2 context digest,
@@ -525,9 +531,10 @@ def _atomic_claim_for_submit(
 
 # ── P1-06: AI Cost Budget & Call Concurrency Control ──
 
-def check_ai_cost_budget(db, *, is_simulated=True, platform='dingtalk', account_id='default', now_ts=None):
+def check_ai_cost_budget(db, *, is_simulated=True, platform='dingtalk', account_id=None, now_ts=None):
     """P1-06: Strictly separates simulated calls from real paid calls, checks daily/monthly call caps
     and cost budgets, and reports unknown pricing honestly without fabricating prices."""
+    account_id = _re_acct(db, account_id)
     ts = float(now_ts if now_ts is not None else time.time())
     gpol = RP.get_global_execution_policy(db, platform=platform, account_id=account_id)
     cl = gpol.get('cost_limits') or {}
@@ -601,9 +608,10 @@ def _generate_offline_safe_draft(room_kind, primary_msg_type, trigger_bodies, co
 def create_or_get_execution_task(
     db, *, room_id, trigger_event_ids, decision=None, decision_id=None,
     person_id=None, speaker_identity_id=None, batch_id=None,
-    platform='dingtalk', account_id='default', action='auto_reply',
+    platform='dingtalk', account_id=None, action='auto_reply',
     is_simulated=True, now_ts=None, actor='system',
 ):
+    account_id = _re_acct(db, account_id)
     """P0-08 & P0-09: Idempotently create (or return existing) execution task bound strictly to
     `(platform, account_id, room_id, sorted trigger_event_ids, action)` with cross-process lease protection."""
     install_execution_tables(db)
@@ -754,7 +762,7 @@ def _finalize_from_countdown(
 
     rid = int(task['room_id'])
     platform = str(task['platform'] or 'dingtalk')
-    account_id = str(task['account_id'] or 'default')
+    account_id = _re_acct(db, task.get('account_id'))
     ad = adapter
 
     ad_state_now = ad.get_adapter_state(task) if hasattr(ad, 'get_adapter_state') else {}
@@ -904,13 +912,14 @@ def run_simulated_execution(
     interrupt_new_msg_during_gen_fn=None, interrupt_during_countdown_fn=None,
     before_submit_hook=None, other_room_markers=None,
     skip_countdown_wait=True, defer_countdown=False, live_health=None,
-    platform='dingtalk', account_id='default', now_ts=None, actor='sim_executor',
+    platform='dingtalk', account_id=None, now_ts=None, actor='sim_executor',
 ):
     """P0-01..P0-06 (Build 4027) & P0-05..P0-15: Execute the COMPLETE end-to-end reply pipeline
     using SimulatorAdapter (ZERO real DingTalk sends, ZERO real input box writes, ZERO paid API calls!).
     All state transitions are atomic BEGIN IMMEDIATE CAS guards; when `defer_countdown=True` or
     `skip_countdown_wait=False`, tasks genuinely pause in COUNTDOWN until `advance_countdown_tasks`
     finalizes them after `countdown_until_ts`."""
+    account_id = _re_acct(db, account_id)
     install_execution_tables(db)
     ts = float(now_ts if now_ts is not None else time.time())
     rid = int(room_id)
@@ -1258,12 +1267,13 @@ def run_simulated_execution(
 
 def advance_countdown_tasks(
     db, *, now_ts=None, adapter=None, live_health=None, other_room_markers=None,
-    before_submit_hook=None, platform='dingtalk', account_id='default', actor='bg_exec_worker',
+    before_submit_hook=None, platform='dingtalk', account_id=None, actor='bg_exec_worker',
 ):
     """P0-04 (Build 4027): Real persistent background countdown processor.
     - Tasks whose `countdown_until_ts > now_ts` stay in COUNTDOWN (still cancellable by user/stop/new msg).
     - Tasks interrupted mid-countdown by emergency stop / takeover / expiry / new message are cancelled immediately.
     - Tasks whose `countdown_until_ts <= now_ts` finalize through REVALIDATING -> atomic submit gate -> SIMULATED."""
+    account_id = _re_acct(db, account_id)
     if _is_ro(db):
         return {'ok': False, 'read_only_protection': True, 'finalized': 0, 'waiting': 0, 'cancelled': 0, 'expired': 0}
     install_execution_tables(db)
@@ -1388,10 +1398,11 @@ def advance_countdown_tasks(
 
 # ── P0-13 & P0-02: Atomic Global Emergency Stop & 6-Mode Per-Room Takeover ──
 
-def trigger_emergency_stop(db, reason='用户点击紧急停止', *, platform='dingtalk', account_id='default', actor='user', now_ts=None):
+def trigger_emergency_stop(db, reason='用户点击紧急停止', *, platform='dingtalk', account_id=None, actor='user', now_ts=None):
     """P0-13 & P0-02 (Build 4027): Atomic single-transaction BEGIN IMMEDIATE emergency stop.
     Serializes strictly against `_atomic_claim_for_submit()` so ZERO race window exists between
     emergency stop and submission. Returns `{'ok': False, ...}` cleanly on read-only or DB error."""
+    account_id = _re_acct(db, account_id)
     if _is_ro(db):
         return {
             'ok': False, 'error_code': 'db_read_only',
@@ -1469,7 +1480,8 @@ def trigger_emergency_stop(db, reason='用户点击紧急停止', *, platform='d
         }
 
 
-def clear_emergency_stop(db, *, platform='dingtalk', account_id='default', actor='user'):
+def clear_emergency_stop(db, *, platform='dingtalk', account_id=None, actor='user'):
+    account_id = _re_acct(db, account_id)
     if _is_ro(db):
         return {'ok': False, 'error_code': 'db_read_only', 'error': '数据库只读保护状态，无法解除紧急停止'}
     try:
@@ -1486,8 +1498,9 @@ def clear_emergency_stop(db, *, platform='dingtalk', account_id='default', actor
         return {'ok': False, 'error_code': 'db_error', 'error': f'解除急停写入数据库失败（{type(e).__name__}）'}
 
 
-def set_room_takeover_execution(db, room_id, *, mode='15m', reason='用户手动接管', platform='dingtalk', account_id='default', now_ts=None, actor='user'):
+def set_room_takeover_execution(db, room_id, *, mode='15m', reason='用户手动接管', platform='dingtalk', account_id=None, now_ts=None, actor='user'):
     """P0-13: 6 per-room takeover modes: 5m | 15m | 30m | 1h | today_end | permanent_off (plus resume)."""
+    account_id = _re_acct(db, account_id)
     if _is_ro(db):
         return {'ok': False, 'error_code': 'db_read_only', 'error': '数据库处于只读保护状态，无法写入会话人工接管'}
     install_execution_tables(db)
@@ -1609,7 +1622,7 @@ def recover_tasks_after_restart(db, *, now_ts=None, actor='restart_recovery'):
 
 def run_background_execution_tick(
     db, *, now_ts=None, live_health=None, defer_countdown=True, adapter=None,
-    platform='dingtalk', account_id='default',
+    platform='dingtalk', account_id=None,
 ):
     """P0-04, P0-05 & P1-07 (Build 4027): Strictly LOCAL, fault-isolated background execution tick
     (ZERO paid cloud calls, ZERO real sends!).
@@ -1617,6 +1630,7 @@ def run_background_execution_tick(
     - Phase 2: Advance real persistent COUNTDOWN tasks (staying in COUNTDOWN until `countdown_until_ts`,
       checking live interruptions & real DingTalk read-only state before finalization!).
     - Phase 3: Pick up newly arrived valid live decisions; new tasks genuinely enter COUNTDOWN first."""
+    account_id = _re_acct(db, account_id)
     ts = float(now_ts if now_ts is not None else time.time())
     if _is_ro(db):
         return {'ok': False, 'read_only_protection': True, 'cloud_calls': 0, 'real_messages_sent': 0, 'last_error': 'db_read_only'}
@@ -1925,9 +1939,10 @@ def classify_pending_and_gaps(db, *, now_ts=None):
     }
 
 
-def get_control_center_status(db, *, platform='dingtalk', account_id='default', now_ts=None):
+def get_control_center_status(db, *, platform='dingtalk', account_id=None, now_ts=None):
     """P1-02 & P1-03 (Build 4029): Complete status payload for the native macOS Auto-Reply Control Center,
     including clear Chinese explanations for account, session, chat bottom, input box, draft & execution gates."""
+    account_id = _re_acct(db, account_id)
     ts = float(now_ts if now_ts is not None else time.time())
     if not _is_ro(db):
         install_execution_tables(db)
@@ -2115,6 +2130,10 @@ def _load_freshest_health_dict():
     lagging copy can never shadow a newer verified atomic snapshot."""
     cands = []
     try:
+        cands.append(config.health_file(create_dir=False))
+    except Exception:
+        pass
+    try:
         db_h = Path(config.db_path()).parent / '.sync-health'
         cands.append(db_h)
     except Exception:
@@ -2184,7 +2203,7 @@ def evaluate_phase5_readiness(db, *, health_dict=None, app_plist_path=None, now_
     _chk('code_build_version', f'代码与策略执行版本号对齐({EXECUTION_BUILD_VERSION})', ver_ok, f'exec={EXECUTION_BUILD_VERSION}, auto_sync={as_ver}')
 
     # 4. Formal App bundle version alignment (optional override path for isolated tests)
-    plist_p = Path(app_plist_path) if app_plist_path else (rp_config.APP_BUNDLE / 'Contents' / 'Info.plist')
+    plist_p = Path(app_plist_path) if app_plist_path else rp_config.APP_BUNDLE / 'Contents/Info.plist'
     if plist_p.is_file():
         try:
             pl = plistlib.loads(plist_p.read_bytes())
@@ -2268,18 +2287,12 @@ def _open_db_cli(db_path, read_only=False):
     if not p.exists():
         print(json.dumps({'ok': False, 'error_code': 'db_missing', 'error': f'数据库文件不存在，已安全暂停：{p}'}, ensure_ascii=False))
         sys.exit(2)
-    if read_only:
-        con = sqlite3.connect(f'file:{p}?mode=ro', uri=True, timeout=5.0)
-        con.execute('PRAGMA query_only=ON')
-        return con
-    con = sqlite3.connect(str(p), timeout=10.0)
-    con.execute('PRAGMA busy_timeout=10000')
-    return con
+    return config.open_unified_db(p, readonly=read_only, timeout=(5.0 if read_only else 10.0))
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description='信笺助手 4.0 回复执行管理器 CLI（Build 4034，模拟执行管理）')
-    ap.add_argument('--db', default=str(config.db_path()))
+    ap.add_argument('--db', default=None)
     ap.add_argument('--ro', action='store_true')
     sub = ap.add_subparsers(dest='cmd', required=True)
 

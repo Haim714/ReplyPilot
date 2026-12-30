@@ -19,6 +19,8 @@ def _evidence(db, room, person, author, title):
             or any(unicodedata.category(ch) in ('Cc','Cf') for ch in title)
             or any(mark in title for mark in sync.BOT_MARKS)):
         return None
+    import account_guard as _ag
+    acct = _ag.resolve_db_account_id(db)
     row=db.execute('''SELECT h.id,h.created_at,i.label FROM conversations c
         JOIN conversation_identity_history h ON h.id=(SELECT max(id) FROM conversation_identity_history
              WHERE from_room_id=c.id OR to_room_id=c.id)
@@ -26,7 +28,7 @@ def _evidence(db, room, person, author, title):
         JOIN people p ON p.id=i.person AND p.platform=c.platform AND p.account_id=c.account_id
         JOIN identity_links l ON l.identity_id=i.id AND l.person_id=p.id
         WHERE c.id=? AND p.id=? AND i.id=? AND c.title=? AND c.kind='direct'
-        AND c.platform='dingtalk' AND c.account_id='default' AND c.identity_status IN ('confirmed','inferred')
+        AND c.platform='dingtalk' AND c.account_id=? AND c.identity_status IN ('confirmed','inferred')
         AND i.sender_type='human' AND i.manual_state='normal' AND i.auto_link_blocked=0
         AND p.kind='human' AND p.source='identity_label' AND l.link_source='system'
         AND i.label=i.display_name AND i.label=p.name AND i.label=p.display_name AND i.label<>c.title
@@ -44,7 +46,7 @@ def _evidence(db, room, person, author, title):
         AND NOT EXISTS (SELECT 1 FROM conversation_conflicts f WHERE f.status='open' AND f.platform=c.platform
             AND f.account_id=c.account_id AND (f.captured_title IN (c.title,i.label)
                 OR c.id IN (SELECT value FROM json_each(f.candidate_room_ids))))''',
-        (room,person,author,title)).fetchone()
+        (room,person,author,title,acct)).fetchone()
     if not row:
         return None
     change,stamp,old=row
@@ -64,9 +66,10 @@ class Unverified(Exception):
 
 
 def reconcile(db,h,title,rows,room,person,grant):
+    import account_guard as _ag
     import scoped_reply as sr
     if (db.in_transaction or sr.busy() or h.get('active_room_id')!=room or h.get('chat_window_count')!=1
-            or h.get('account_id')!='default' or h.get('in_history_browse_mode') or h.get('failures')
+            or h.get('account_id')!=_ag.resolve_db_account_id(db) or h.get('in_history_browse_mode') or h.get('failures')
             or not all(h.get(k) for k in ('session_verified','live_account_verified','storage_ok',
                                             'window_bound','bottom_evidence_trusted','dingtalk_pid','visible_tail_event_id'))
             or h.get('visible_tail_event_id')!=h.get('latest_db_event_id')):

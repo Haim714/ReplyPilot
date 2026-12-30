@@ -1,9 +1,10 @@
 """Offline ordered-message example. No real conversation IDs or screen reads."""
 from sync import Timeline
+from test_account_fixture import TEST_ACCOUNT_UUID
 
 
 def main():
-    timeline = Timeline(':memory:')
+    timeline = Timeline(':memory:', account_id=TEST_ACCOUNT_UUID)
     rows = [[None, 'self' if i in (2, 5) else 'other', '', f'Demo message {i}', None] for i in range(10)]
     for _ in range(3):
         timeline.ingest('Demo', rows, 'history')

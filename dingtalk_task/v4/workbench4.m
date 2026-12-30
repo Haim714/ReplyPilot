@@ -1,6 +1,8 @@
 #import "storage_paths.inc"
 #import <Foundation/Foundation.h>
 #import <sqlite3.h>
+#include <fcntl.h>
+#include <sys/file.h>
 static sqlite3 *historyDB;
 static BOOL runSQL(const char *sql){return historyDB&&sqlite3_exec(historyDB,sql,NULL,NULL,NULL)==SQLITE_OK;}
 
@@ -23,13 +25,96 @@ static NSString *cardUniqueKey(NSArray *card){
  if(rid)return [NSString stringWithFormat:@"id:%@",rid];
  return card.count?[@"legacy:" stringByAppendingString:card[0]]:@"";
 }
-static NSDictionary *load40(NSString *legacy){
+static NSString *gActiveAccountDBPath=nil;
+static BOOL gMultiAccountActive=NO;
+
+static NSString *xjRuntimePath(NSString *name){
+ NSString *env=NSProcessInfo.processInfo.environment[@"XINJIAN_V4_DIR"];
+ if(env.length)return [env stringByAppendingPathComponent:name];
+ // P1 #8: Deployed formal app uses its own self-contained Contents/Resources/runtime FIRST!
+ NSString *resDir=NSBundle.mainBundle.resourcePath;
+ if(resDir.length){
+  NSString *bundled=[[resDir stringByAppendingPathComponent:@"runtime"] stringByAppendingPathComponent:name];
+  if([NSFileManager.defaultManager fileExistsAtPath:bundled])return bundled;
+ }
+ NSString *sib=[[NSBundle.mainBundle.bundlePath stringByDeletingLastPathComponent] stringByAppendingPathComponent:name];
+ if(sib.length&&[NSFileManager.defaultManager fileExistsAtPath:sib])return sib;
+ NSString *fixed=[[[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ReplyPilot"] stringByAppendingPathComponent:@"v4"] stringByAppendingPathComponent:name];
+ if([NSFileManager.defaultManager fileExistsAtPath:fixed])return fixed;
+ return resDir.length?[[resDir stringByAppendingPathComponent:@"runtime"] stringByAppendingPathComponent:name]:sib;
+}
+
+static NSString *accountRegistryStamp(void){
+ NSString *envRoot=NSProcessInfo.processInfo.environment[@"XINJIAN_DATA_ROOT"];
+ NSString *baseRoot=envRoot.length?envRoot:[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ReplyPilot"];
+ NSString *regDB=[[baseRoot stringByAppendingPathComponent:@"账号管理"] stringByAppendingPathComponent:@"accounts.sqlite3"];
+ NSFileManager *fm=NSFileManager.defaultManager;
+ NSDictionary *a=[fm attributesOfItemAtPath:regDB error:nil];
+ if(!a)return @"";
+ NSDictionary *w=[fm attributesOfItemAtPath:[regDB stringByAppendingString:@"-wal"] error:nil];
+ return [NSString stringWithFormat:@"%.3f:%@|%.3f:%@",
+  [a.fileModificationDate timeIntervalSince1970],a[NSFileSize]?:@0,
+  [w.fileModificationDate timeIntervalSince1970],w[NSFileSize]?:@0];
+}
+
+static NSString *resolveWorkbenchDBPath(void){
  NSString *env=NSProcessInfo.processInfo.environment[@"XINJIAN_CONTACTS_DB"];
- NSString *path=env.length?env:nil;
- if(!path.length)path=rpDatabasePath();
+ if(env.length)return env;
+ NSString *envRoot=NSProcessInfo.processInfo.environment[@"XINJIAN_DATA_ROOT"];
+ NSString *baseRoot=envRoot.length?envRoot:[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ReplyPilot"];
+ NSString *regDB=[[baseRoot stringByAppendingPathComponent:@"账号管理"] stringByAppendingPathComponent:@"accounts.sqlite3"];
+ if([NSFileManager.defaultManager fileExistsAtPath:regDB]){
+  gMultiAccountActive=YES;
+  return gActiveAccountDBPath.length?gActiveAccountDBPath:@"";
+ }
+ gMultiAccountActive=NO;
+ NSString *cfg=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ReplyPilot/.db-path"];
+ NSString *path=[NSString stringWithContentsOfFile:cfg encoding:NSUTF8StringEncoding error:nil];
+ path=[path stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+ return path.length?path:rpDatabasePath();
+}
+
+static sqlite3 *openWorkbenchReadonlyDB(NSString *path){
+ if(!path.length)return NULL;
+ sqlite3 *db=NULL;
+ if(sqlite3_open_v2(path.fileSystemRepresentation,&db,SQLITE_OPEN_READONLY,NULL)==SQLITE_OK){
+  sqlite3_busy_timeout(db,350);
+  sqlite3_stmt *probe=NULL;
+  if(sqlite3_prepare_v2(db,"SELECT 1 FROM sqlite_master LIMIT 1",-1,&probe,NULL)==SQLITE_OK){
+   sqlite3_step(probe);
+   sqlite3_finalize(probe);
+   return db;
+  }
+  sqlite3_close(db);db=NULL;
+ }else if(db){
+  sqlite3_close(db);db=NULL;
+ }
+ // P1-01: Safe WAL-without-shm fallback strictly ONLY when no non-empty -wal file exists!
+ NSString *walPath=[path stringByAppendingString:@"-wal"];
+ NSDictionary *walAttr=[NSFileManager.defaultManager attributesOfItemAtPath:walPath error:nil];
+ if(walAttr&&[walAttr[NSFileSize] unsignedLongLongValue]>0)return NULL;
+ NSString *enc=[path stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]];
+ NSString *uri=[NSString stringWithFormat:@"file:%@?mode=ro&immutable=1",enc?:path];
+ if(sqlite3_open_v2(uri.UTF8String,&db,SQLITE_OPEN_READONLY|SQLITE_OPEN_URI,NULL)==SQLITE_OK){
+  sqlite3_stmt *probe=NULL;
+  if(sqlite3_prepare_v2(db,"SELECT 1 FROM sqlite_master LIMIT 1",-1,&probe,NULL)==SQLITE_OK){
+   sqlite3_step(probe);
+   sqlite3_finalize(probe);
+   return db;
+  }
+  sqlite3_close(db);db=NULL;
+ }else if(db){
+  sqlite3_close(db);db=NULL;
+ }
+ return NULL;
+}
+
+static NSDictionary *load40(NSString *legacy){
+ NSString *path=resolveWorkbenchDBPath();
  if(historyDB){sqlite3_close(historyDB);historyDB=NULL;}
- if(sqlite3_open_v2(path.fileSystemRepresentation,&historyDB,SQLITE_OPEN_READONLY,NULL)!=SQLITE_OK){lastIssue=dbProblem();sqlite3_close(historyDB);historyDB=NULL;return nil;}
- sqlite3_busy_timeout(historyDB,350);
+ if(!path.length){lastIssue=gMultiAccountActive?@"未选择活动账号，请在账号管理中选择或核实账号":@"数据库路径为空";return nil;}
+ historyDB=openWorkbenchReadonlyDB(path);
+ if(!historyDB){lastIssue=dbProblem();return nil;}
  if(!runSQL("PRAGMA foreign_keys=ON"))return nil;
  NSMutableDictionary *saved=[NSMutableDictionary dictionary];
  sqlite3_stmt *q=NULL;
@@ -81,8 +166,29 @@ static NSString *historyStamp(void){
  if(sqlite3_prepare_v2(historyDB,"SELECT coalesce((SELECT value FROM sync_state WHERE key='history_version'),'') || '#' || coalesce((SELECT count(*) FROM events),0)",-1,&q,NULL)==SQLITE_OK&&sqlite3_step(q)==SQLITE_ROW){const unsigned char *s=sqlite3_column_text(q,0);if(s)v=[NSString stringWithUTF8String:(const char*)s];}
  sqlite3_finalize(q);return v;
 }
+static NSString *xjRuntimeStateDir(void){
+ NSString *env=NSProcessInfo.processInfo.environment[@"XINJIAN_RUNTIME_STATE_DIR"];
+ if(env.length)return env;
+ NSString *envRoot=NSProcessInfo.processInfo.environment[@"XINJIAN_DATA_ROOT"];
+ NSString *baseRoot=envRoot.length?envRoot:[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ReplyPilot"];
+ return [baseRoot stringByAppendingPathComponent:@"运行状态"];
+}
+static NSData *loadRuntimeHealthData(void){
+ NSString *p1=[xjRuntimeStateDir() stringByAppendingPathComponent:@".sync-health"];
+ NSData *d=[NSData dataWithContentsOfFile:p1];
+ if(d)return d;
+ NSString *dbp=resolveWorkbenchDBPath();
+ if(dbp.length){
+  NSString *p2=[dbp.stringByDeletingLastPathComponent stringByAppendingPathComponent:@".sync-health"];
+  d=[NSData dataWithContentsOfFile:p2];
+  if(d)return d;
+ }
+ return nil;
+}
 static NSString *runtimeStatusText(void){
- NSString *dbp=rpDatabasePath();NSString *p=[dbp.stringByDeletingLastPathComponent stringByAppendingPathComponent:@".sync-health"];NSData *data=[NSData dataWithContentsOfFile:p];if(!data)return @"后台状态文件不可读";
+ NSString *dbp=resolveWorkbenchDBPath();
+ if(!dbp.length)return gMultiAccountActive?@"多账号模式：请先在「账号」中选择或核实账号":@"后台状态文件不可读";
+ NSData *data=loadRuntimeHealthData();if(!data)return @"后台状态文件不可读";
  NSError *err=nil;NSDictionary *h=[NSJSONSerialization JSONObjectWithData:data options:0 error:&err];if(![h isKindOfClass:NSDictionary.class])return @"后台状态格式异常";
  id vst=h[@"state"],vwin=h[@"window_state"],vsv=h[@"session_verified"],vstor=h[@"storage_ok"];
  NSString *state=[vst isKindOfClass:NSString.class]?vst:@"unknown",*win=[vwin isKindOfClass:NSString.class]?vwin:@"unknown";
@@ -102,9 +208,7 @@ static NSString *runtimeStatusText(void){
 static BOOL independentListenerAXHealthy(void){
  // Item #6 (Build 4052): Accessibility TCC is held by 信笺监听服务.app, NOT by 信笺助手.app.
  // Check live .sync-health so workbench never falsely alarms about missing Accessibility when listener is healthy.
- NSString *dbp=rpDatabasePath();
- NSString *p=[dbp.stringByDeletingLastPathComponent stringByAppendingPathComponent:@".sync-health"];
- NSData *data=[NSData dataWithContentsOfFile:p];
+ NSData *data=loadRuntimeHealthData();
  if(!data)return NO;
  NSDictionary *h=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
  if(![h isKindOfClass:NSDictionary.class])return NO;
@@ -542,10 +646,11 @@ static BOOL fixedDD(NSDictionary *d){NSString *reply=@"你好，请留言。";AX
 #import "memory_panel.inc"
 #import "auto_reply_panel.inc"
 #import "decision_panel.inc"
+#import "account_panel.inc"
 @implementation Desk { NSMutableDictionary *archive39; NSPopUpButton *depth39; NSPopUpButton *people395; NSString *active395; NSArray *shown395; NSButton *auto38; BOOL busy38; NSDictionary *baseline; BOOL groupOn,waitEcho; NSDictionary *previousDD; NSButton *ddButton; NSDate *waitingUntil; NSTextField *diag; NSString *priorPane; NSInteger captures; NSString *lastResult; NSPopUpButton *mode; NSButton *armed; NSInteger generation; NSDictionary *last,*bound; NSString *peer; NSDate *recent;
  NSButton *watch;NSTextField *hint;NSTableView *list;NSMutableArray *queue;NSArray *seen,*current;BOOL scanning;NSMapTable *drafts,*edits;
 
- NSPanel *prefs;NSScrollView *thread;NSTextField *titleLine,*subtitle;NSWindow *w; NSStackView *stack; NSTextField *status,*model; NSSecureTextField *key; NSTextView *msg,*reply; NSPopUpButton *role; NSButton *generate,*save; NSURLSession *session; NSString *historyStampValue; ContactsPanelController *contactsCtrl; AIPanelController *aiPanelCtrl; SyncPanelController *syncCtrl; AISettingsController *aiSettingsCtrl; MemoryCenterController *memoryCtrl; NSDictionary *roomMemoryData; NSButton *navMemBtn; DecisionInboxController *decisionCtrl; NSDictionary *roomDecisionData; NSButton *navInboxBtn; AutoReplyControlCenterController *autoReplyCtrl; NSButton *navAutoReplyBtn,*navEmergencyBtn;
+ NSPanel *prefs;NSScrollView *thread;NSTextField *titleLine,*subtitle;NSWindow *w; NSStackView *stack; NSTextField *status,*model; NSSecureTextField *key; NSTextView *msg,*reply; NSPopUpButton *role; NSButton *generate,*save; NSURLSession *session; NSString *historyStampValue; ContactsPanelController *contactsCtrl; AIPanelController *aiPanelCtrl; SyncPanelController *syncCtrl; AISettingsController *aiSettingsCtrl; MemoryCenterController *memoryCtrl; NSDictionary *roomMemoryData; NSButton *navMemBtn; DecisionInboxController *decisionCtrl; NSDictionary *roomDecisionData; NSButton *navInboxBtn; AutoReplyControlCenterController *autoReplyCtrl; AccountManagerController *accountCtrl; NSButton *navAutoReplyBtn,*navEmergencyBtn,*navAccountBtn; NSDictionary *activeAccountStatus;
  // Phase 3 Round 3 Unified AI Context, ReplyTask binding & mock test hooks
  NSPopUpButton *aiTimeRange;
  NSButton *aiCrossRoomChk,*aiDesensitizeChk,*aiPreviewBtn,*contactJointAnalyzeBtn;
@@ -600,6 +705,79 @@ static BOOL fixedDD(NSDictionary *d){NSString *reply=@"你好，请留言。";AX
  NSMenu *mbMenu;
  NSMenuItem *mbStatusLineItem,*mbDetailLineItem,*mbTodayLineItem,*mbReviewItem,*mbPause15Item,*mbPause60Item,*mbPauseAllItem,*mbResumeItem,*mbAutostartItem,*mbVersionItem;
  BOOL loginAutostartEnabled;
+ int appRunSessionLockFd;
+ int singleInstanceLockFd;
+ NSString *lastAccountRegistryStamp;
+ BOOL startupRecoveryBlocked;
+ NSDictionary *lastStartupRecoveryReport;
+}
+-(void)ensureAccountCtrl{
+ if(!accountCtrl){
+  accountCtrl=[AccountManagerController new];
+  __weak Desk *weakSelf=self;
+  accountCtrl.onAccountContextChanged=^(NSDictionary *st){[weakSelf applyAccountContextSnapshot:st];};
+ }
+}
+-(void)openAccountManager:(id)sender{
+ [self ensureAccountCtrl];
+ [accountCtrl showPanel];
+}
+-(void)applyAccountContextSnapshot:(NSDictionary*)st{
+ if(![st isKindOfClass:NSDictionary.class])return;
+ activeAccountStatus=st;
+ // Strictly close old DB handle & wipe ALL UI caches/lists/drafts/inspector/sub-panels before loading new account!
+ if(historyDB){sqlite3_close(historyDB);historyDB=NULL;}
+ [archive39 removeAllObjects];
+ [queue removeAllObjects];
+ visibleQueue=@[];dualContacts=@[];currentRoomEvents=@[];contactTimeline=@[];currentRoomMembers=@[];
+ roomMetaByTitle=@{};roomMetaByID=@{};current=nil;seen=nil;selectedContactID=nil;inspectedPersonID=nil;
+ currentContactDetail=nil;inspectorDetail=nil;
+ activeAIBundle=nil;assistantState=nil;roomMemoryData=nil;roomDecisionData=nil;
+ [drafts removeAllObjects];[edits removeAllObjects];
+ if(reply)reply.string=@"";
+ if(msg)msg.string=@"";
+ if(assistDraftView)assistDraftView.string=@"";
+ if(titleLine)titleLine.stringValue=@"";
+ if(subtitle)subtitle.stringValue=@"";
+ if(contactNameLbl)contactNameLbl.stringValue=@"请选择左侧联系人";
+ if(contactMetaLbl)contactMetaLbl.stringValue=@"";
+ if(contactTimeLbl)contactTimeLbl.stringValue=@"";
+ if(contactOrderLbl)contactOrderLbl.stringValue=@"";
+ NSPanel *acctWin=accountCtrl?[accountCtrl panelWindow]:nil;
+ for(NSWindow *win in [NSApp.windows copy]){
+  if(win!=w&&win!=acctWin)[win orderOut:nil];
+ }
+ contactsCtrl=nil;autoReplyCtrl=nil;memoryCtrl=nil;decisionCtrl=nil;aiPanelCtrl=nil;syncCtrl=nil;
+
+ NSString *dbp=[st[@"active_db_path"] isKindOfClass:NSString.class]?st[@"active_db_path"]:@"";
+ gActiveAccountDBPath=dbp.length?dbp:nil;
+ NSString *pill=[st[@"pill_text"] isKindOfClass:NSString.class]?st[@"pill_text"]:@"";
+ NSString *prodVer=NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]?:@"4.1";
+ if(w&&pill.length)w.title=[NSString stringWithFormat:@"信笺助手 %@ · %@",prodVer,pill];
+ if(hint&&[st[@"banner_text"] isKindOfClass:NSString.class])hint.stringValue=st[@"banner_text"];
+ if(status&&[st[@"banner_text"] isKindOfClass:NSString.class])status.stringValue=st[@"banner_text"];
+
+ if(gActiveAccountDBPath.length){
+  NSDictionary *saved=load40(file39());
+  [self reloadRoomsMeta];
+  for(id k in saved){id v=saved[k];if([v isKindOfClass:NSArray.class]&&[v count]==4&&[v[3] isKindOfClass:NSArray.class]){archive39[k]=v;[queue addObject:v];}}
+  [self rebuildVisibleQueue];
+  [self reloadContactsSidebar];
+  historyStampValue=historyStamp();
+ }
+ [list reloadData];
+ if(viewMode==0&&visibleQueue.count){
+  [list selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+  [self tableViewSelectionDidChange:nil];
+ }else if(viewMode==1&&dualContacts.count){
+  [list selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+  [self tableViewSelectionDidChange:nil];
+ }else{
+  [list deselectAll:nil];
+  [self renderChat];
+  [self renderContactView];
+  [self renderInspector];
+ }
 }
 -(void)ensureContactsCtrl{
  if(!contactsCtrl){
@@ -769,7 +947,7 @@ static BOOL fixedDD(NSDictionary *d){NSString *reply=@"你好，请留言。";AX
  }
  NSDictionary *meta=@{
   @"pid":@(getpid()),
-  @"product_version":info[@"CFBundleShortVersionString"]?:@"4.0",
+  @"product_version":info[@"CFBundleShortVersionString"]?:@"4.1",
   @"running_build":info[@"CFBundleVersion"]?:@"",
   @"build_time":info[@"XJBuildTime"]?:@"",
   @"bundle_id":info[@"CFBundleIdentifier"]?:@"app.replypilot.desktop",
@@ -789,7 +967,8 @@ static BOOL fixedDD(NSDictionary *d){NSString *reply=@"你好，请留言。";AX
  mbStatusItem=[[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
  if(mbStatusItem.button){
   mbStatusItem.button.title=@"● 信笺";
-  mbStatusItem.button.toolTip=@"信笺助手 4.0 · 后台自动托管";
+  NSString *pv=NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]?:@"4.1";
+  mbStatusItem.button.toolTip=[NSString stringWithFormat:@"信笺助手 %@ · 后台自动托管",pv];
  }
  mbMenu=[[NSMenu alloc] initWithTitle:@"信笺助手"];
  mbStatusLineItem=[[NSMenuItem alloc] initWithTitle:@"状态：正在连接后台…" action:nil keyEquivalent:@""];
@@ -829,7 +1008,8 @@ static BOOL fixedDD(NSDictionary *d){NSString *reply=@"你好，请留言。";AX
  NSMutableAttributedString *att=[[NSMutableAttributedString alloc] initWithString:label attributes:@{NSFontAttributeName:[NSFont menuBarFontOfSize:12]}];
  [att addAttribute:NSForegroundColorAttributeName value:dotCol range:NSMakeRange(0,1)];
  mbStatusItem.button.attributedTitle=att;
- mbStatusItem.button.toolTip=res[@"status_text"]?:@"信笺助手 4.0";
+ NSString *pvTip=NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]?:@"4.1";
+ mbStatusItem.button.toolTip=res[@"status_text"]?:[NSString stringWithFormat:@"信笺助手 %@",pvTip];
  mbStatusLineItem.title=res[@"status_text"]?:@"🟢 后台运行中";
  NSDictionary *hs=[res[@"home_status"] isKindOfClass:NSDictionary.class]?res[@"home_status"]:@{};
  if(hs.count){
@@ -891,10 +1071,12 @@ static BOOL fixedDD(NSDictionary *d){NSString *reply=@"你好，请留言。";AX
  [self openPendingReviewsCenter:nil];
 }
 -(void)runDeskActionPayload:(NSDictionary*)payload{
+ NSString *dbp=contactsDBPath();
+ if(!dbp.length)return;
  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
   NSString *script=[[replyExecutionScriptPath() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"desk_rules.py"];
   NSTask *t=[NSTask new];t.executableURL=[NSURL fileURLWithPath:contactsPythonPath()];
-  t.arguments=@[@"-B",script,contactsDBPath()];NSPipe *inP=[NSPipe pipe],*outP=[NSPipe pipe];
+  t.arguments=@[@"-B",script,dbp];NSPipe *inP=[NSPipe pipe],*outP=[NSPipe pipe];
   t.standardInput=inP;t.standardOutput=outP;t.standardError=NSFileHandle.fileHandleWithNullDevice;
   if(![t launchAndReturnError:nil])return;
   @try{
@@ -926,12 +1108,106 @@ static BOOL fixedDD(NSDictionary *d){NSString *reply=@"你好，请留言。";AX
  }
  return YES;
 }
+-(void)releaseAppRunSessionLease{
+ if(appRunSessionLockFd>0){
+  flock(appRunSessionLockFd,LOCK_UN);
+  close(appRunSessionLockFd);
+  appRunSessionLockFd=0;
+ }
+ if(singleInstanceLockFd>0){
+  flock(singleInstanceLockFd,LOCK_UN);
+  close(singleInstanceLockFd);
+  singleInstanceLockFd=0;
+ }
+}
+-(BOOL)acquireSingleFormalInstanceLock:(NSArray<NSString*>*)args{
+ // P0-03: Enforce strict single-instance formal Workbench (skipped ONLY in isolated test/capture runs).
+ NSString *envRoot=NSProcessInfo.processInfo.environment[@"XINJIAN_DATA_ROOT"]?:@"";
+ if([envRoot hasPrefix:@"/tmp/"]||[envRoot hasPrefix:@"/private/tmp/"]||[envRoot hasPrefix:@"/var/folders/"])return YES;
+ for(NSString *a in args){
+  if([a hasSuffix:@"-test"]||[a hasPrefix:@"--capture-"]||[a isEqualToString:@"--sandbox-acceptance-mode"]||[a isEqualToString:@"--ui-test"])return YES;
+ }
+ int fd=open("/private/tmp/replypilot_workbench_single_instance.lock",O_CREAT|O_RDWR,0600);
+ if(fd<0)return YES;
+ if(flock(fd,LOCK_EX|LOCK_NB)!=0){
+  close(fd);
+  NSString *bid=NSBundle.mainBundle.bundleIdentifier?:@"app.replypilot.desktop";
+  pid_t me=getpid();
+  for(NSRunningApplication *app in [NSRunningApplication runningApplicationsWithBundleIdentifier:bid]){
+   if(app.processIdentifier!=me){[app activateWithOptions:0];break;}
+  }
+  return NO;
+ }
+ ftruncate(fd,0);
+ char buf[64];
+ int n=snprintf(buf,sizeof(buf),"%d\n",(int)getpid());
+ if(n>0)write(fd,buf,(size_t)n);
+ singleInstanceLockFd=fd;
+ return YES;
+}
+-(BOOL)runAccountStartupRecoveryBeforeBusiness{
+ // P0-01 & P1-01: Execute unified account startup recovery BEFORE any business operation or
+ // background listener start, and hold a kernel LOCK_SH lease on .app-run-session.lock for the
+ // lifetime of the Workbench process (automatically released on exit or crash).
+ NSString *envRoot=NSProcessInfo.processInfo.environment[@"XINJIAN_DATA_ROOT"];
+ NSString *baseRoot=envRoot.length?envRoot:[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ReplyPilot"];
+ NSString *regDir=[baseRoot stringByAppendingPathComponent:@"账号管理"];
+ NSString *regDB=[regDir stringByAppendingPathComponent:@"accounts.sqlite3"];
+ if(![NSFileManager.defaultManager fileExistsAtPath:regDB]){
+  startupRecoveryBlocked=NO;
+  return YES;
+ }
+ NSString *script=[[replyExecutionScriptPath() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"account_switch.py"];
+ NSTask *t=[NSTask new];
+ t.executableURL=[NSURL fileURLWithPath:contactsPythonPath()];
+ t.arguments=@[@"-B",script,@"startup-recover",@"--owner",@"workbench",@"--base-root",baseRoot];
+ NSPipe *outP=[NSPipe pipe];
+ t.standardOutput=outP;
+ t.standardError=NSFileHandle.fileHandleWithNullDevice;
+ if(![t launchAndReturnError:nil]){
+  startupRecoveryBlocked=YES;
+  return NO;
+ }
+ NSData *d=[outP.fileHandleForReading readDataToEndOfFile];
+ [t waitUntilExit];
+ NSDictionary *res=d.length?[NSJSONSerialization JSONObjectWithData:d options:0 error:nil]:nil;
+ lastStartupRecoveryReport=[res isKindOfClass:NSDictionary.class]?res:nil;
+ BOOL ok=([res isKindOfClass:NSDictionary.class]&&[res[@"ok"] boolValue]&&[res[@"ready_for_business"] boolValue]);
+ if(!ok){
+  startupRecoveryBlocked=YES;
+  return NO;
+ }
+ // Acquire persistent LOCK_SH lease on .app-run-session.lock while Workbench remains alive
+ if(appRunSessionLockFd<=0){
+  NSString *leasePath=[regDir stringByAppendingPathComponent:@".app-run-session.lock"];
+  int fd=open(leasePath.fileSystemRepresentation,O_CREAT|O_RDWR,0600);
+  if(fd>=0){
+   if(flock(fd,LOCK_SH)==0){
+    appRunSessionLockFd=fd;
+   }else{
+    close(fd);
+   }
+  }
+ }
+ startupRecoveryBlocked=NO;
+ return YES;
+}
+-(void)applicationWillTerminate:(NSNotification*)n{
+ [self releaseAppRunSessionLease];
+}
 -(void)runAutopilotAction:(NSString*)actName{
  if([self isUITestMode])return;
+ if(startupRecoveryBlocked&&([actName isEqualToString:@"autopilotBootstrap"]||[actName isEqualToString:@"autopilotStatus"]))return;
+ NSString *dbp=contactsDBPath();
+ if(!dbp.length){
+  NSString *bn=[activeAccountStatus[@"banner_text"] isKindOfClass:NSString.class]?activeAccountStatus[@"banner_text"]:@"未选择活动账号，请在左侧「账号」中选择或核实账号";
+  if(bn.length)self->hint.stringValue=bn;
+  return;
+ }
  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
   NSString *script=[[replyExecutionScriptPath() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"desk_rules.py"];
   NSTask *t=[NSTask new];t.executableURL=[NSURL fileURLWithPath:contactsPythonPath()];
-  t.arguments=@[@"-B",script,contactsDBPath()];NSPipe *inP=[NSPipe pipe],*outP=[NSPipe pipe];
+  t.arguments=@[@"-B",script,dbp];NSPipe *inP=[NSPipe pipe],*outP=[NSPipe pipe];
   t.standardInput=inP;t.standardOutput=outP;t.standardError=NSFileHandle.fileHandleWithNullDevice;
   if(![t launchAndReturnError:nil])return;
   NSDictionary *res=nil;
@@ -2695,6 +2971,29 @@ if(![queue containsObject:sample])[queue addObject:sample];[self rebuildVisibleQ
 }
 -(void)refreshHistoryFromDB{
  subtitle.stringValue=runtimeStatusText();
+ // P0 #3: Detect external changes to accounts.sqlite3 (from background worker / CLI) and resync UI immediately!
+ NSString *rStamp=accountRegistryStamp();
+ if(rStamp.length&&![rStamp isEqualToString:lastAccountRegistryStamp?:@""]){
+  lastAccountRegistryStamp=rStamp;
+  NSDictionary *acctSnap=runAccountBridgeAction(@{@"action":@"status",@"include_counts":@NO});
+  if([acctSnap isKindOfClass:NSDictionary.class]&&[acctSnap[@"multi_account_initialized"] boolValue]){
+   NSString *oldAuid=[activeAccountStatus[@"active_account_uuid"] isKindOfClass:NSString.class]?activeAccountStatus[@"active_account_uuid"]:@"";
+   NSString *newAuid=[acctSnap[@"active_account_uuid"] isKindOfClass:NSString.class]?acctSnap[@"active_account_uuid"]:@"";
+   NSDictionary *oldAA=[activeAccountStatus[@"active_account"] isKindOfClass:NSDictionary.class]?activeAccountStatus[@"active_account"]:nil;
+   NSDictionary *newAA=[acctSnap[@"active_account"] isKindOfClass:NSDictionary.class]?acctSnap[@"active_account"]:nil;
+   NSDictionary *oldGS=[activeAccountStatus[@"global_emergency_stop"] isKindOfClass:NSDictionary.class]?activeAccountStatus[@"global_emergency_stop"]:nil;
+   NSDictionary *newGS=[acctSnap[@"global_emergency_stop"] isKindOfClass:NSDictionary.class]?acctSnap[@"global_emergency_stop"]:nil;
+   NSString *oldSt=[oldAA[@"account_status"] isKindOfClass:NSString.class]?oldAA[@"account_status"]:@"";
+   NSString *newSt=[newAA[@"account_status"] isKindOfClass:NSString.class]?newAA[@"account_status"]:@"";
+   BOOL oldGs=[oldGS[@"active"] respondsToSelector:@selector(boolValue)]&&[oldGS[@"active"] boolValue];
+   BOOL newGs=[newGS[@"active"] respondsToSelector:@selector(boolValue)]&&[newGS[@"active"] boolValue];
+   if(![oldAuid isEqualToString:newAuid]||![oldSt isEqualToString:newSt]||oldGs!=newGs){
+    [self applyAccountContextSnapshot:acctSnap];
+    return;
+   }
+   activeAccountStatus=acctSnap;
+  }
+ }
  NSString *stamp=historyStamp();if(!stamp.length||[stamp isEqual:historyStampValue])return;
  if(!generate.enabled)return;
  // P1-02: NEVER early-return while user is editing a draft! Preserve reply.string & edited msg.string cleanly!
@@ -3270,6 +3569,7 @@ static NSArray *filter395(NSArray *card,NSString *name){
  if(navInboxBtn)navInboxBtn.frame=NSMakeRect(6,H-116,56,42);
  navConvBtn.frame=NSMakeRect(6,H-168,56,42);
  navContactBtn.frame=NSMakeRect(6,H-220,56,42);
+ if(navAccountBtn)navAccountBtn.frame=NSMakeRect(6,H-272,56,42);
  if(navEmergencyBtn)navEmergencyBtn.frame=NSMakeRect(6,64,56,38);
  navPrefsBtn.frame=NSMakeRect(6,18,56,36);
 
@@ -3346,6 +3646,138 @@ static NSArray *filter395(NSArray *card,NSString *name){
  inspTitleLbl.frame=NSMakeRect(14,H-60,160,18);
  inspCloseBtn.frame=NSMakeRect(inspW-34,H-36,24,24);
  inspectorScroll.frame=NSMakeRect(1,8,MAX(10,inspW-2),MAX(100,H-70));
+}
+-(BOOL)runAccountUIE2ETestToDir:(NSString*)outDir{
+ NSString *envRoot=NSProcessInfo.processInfo.environment[@"XINJIAN_DATA_ROOT"]?:@"";
+ if(!([envRoot hasPrefix:@"/tmp/"]||[envRoot hasPrefix:@"/private/tmp/"]||[envRoot hasPrefix:@"/var/folders/"])){
+  fprintf(stderr,"REFUSED: --account-ui-e2e-test requires isolated XINJIAN_DATA_ROOT in /tmp or /var/folders\n");
+  return NO;
+ }
+ [NSFileManager.defaultManager createDirectoryAtPath:outDir withIntermediateDirectories:YES attributes:nil error:nil];
+ [self ensureAccountCtrl];
+ BOOL controlsOK=[accountCtrl verifyControlsReady];
+ [accountCtrl showPanel];
+ [accountCtrl refreshStatus];
+ NSPanel *ap=[accountCtrl panelWindow];
+ [ap.contentView layoutSubtreeIfNeeded];
+ [ap displayIfNeeded];
+ NSRect apr=ap.contentView.bounds;
+ NSBitmapImageRep *apRep=[ap.contentView bitmapImageRepForCachingDisplayInRect:apr];
+ [ap.contentView cacheDisplayInRect:apr toBitmapImageRep:apRep];
+ BOOL savedPanel=[[apRep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[outDir stringByAppendingPathComponent:@"account_manager_panel.png"] atomically:YES];
+
+ NSArray *accts=[accountCtrl currentAccounts];
+ NSDictionary *acctA=nil,*acctB=nil;
+ for(NSDictionary *a in accts){
+  if([a[@"display_name"] isEqualToString:@"验收账号A"])acctA=a;
+  if([a[@"display_name"] isEqualToString:@"验收账号B"])acctB=a;
+ }
+ if(!acctA||!acctB){fprintf(stderr,"FAIL: expected 验收账号A and 验收账号B\n");return NO;}
+
+ // Switch to Account A (UNVERIFIED readonly) and verify EVERY sub-check of loadedA (P1-01)
+ NSDictionary *swA=runAccountBridgeAction(@{@"action":@"switch-account",@"account_uuid":acctA[@"account_uuid"],@"confirmed":@YES,@"allow_unverified_readonly":@YES,@"skip_identity_probe":@YES});
+ if(![swA[@"ok"] boolValue]){fprintf(stderr,"FAIL: switch to A failed\n");return NO;}
+ [accountCtrl applyStatusSnapshot:swA[@"status"] notifyParent:YES];
+
+ NSInteger ctxEventsA=0;
+ if(historyDB){
+  sqlite3_stmt *cs=NULL;
+  if(sqlite3_prepare_v2(historyDB,"SELECT count(*) FROM context_events WHERE position IS NOT NULL",-1,&cs,NULL)==SQLITE_OK){
+   if(sqlite3_step(cs)==SQLITE_ROW)ctxEventsA=(NSInteger)sqlite3_column_int64(cs,0);
+   sqlite3_finalize(cs);
+  }
+ }
+ NSDictionary *cCliRes=runContactsCLI(@[@"list",@"--search",@"",@"--filter",@"all"]);
+ BOOL contactsCliOK=([cCliRes isKindOfClass:NSDictionary.class]&&[cCliRes[@"ok"] boolValue]&&[cCliRes[@"contacts"] isKindOfClass:NSArray.class]);
+ NSInteger nonSelfContactsA=0;
+ NSMutableSet *nonSelfNamesA=[NSMutableSet set];
+ for(NSDictionary *c in dualContacts){
+  NSString *k=[c[@"kind"] isKindOfClass:NSString.class]?c[@"kind"]:@"";
+  if(![k isEqualToString:@"self"]){
+   nonSelfContactsA++;
+   NSString *nm=[c[@"name"] isKindOfClass:NSString.class]?c[@"name"]:@"";
+   if(nm.length)[nonSelfNamesA addObject:nm];
+  }
+ }
+ NSUInteger queueCountA=visibleQueue.count;
+ NSUInteger contactsCountA=dualContacts.count;
+ NSString *firstRoomTitleA=(visibleQueue.count&&[visibleQueue[0] isKindOfClass:NSArray.class]&&[visibleQueue[0] count]>0)?[visibleQueue[0][0] description]:@"";
+ BOOL titleMatchedA=(firstRoomTitleA.length>0&&titleLine.stringValue.length>0&&[titleLine.stringValue containsString:firstRoomTitleA]);
+ BOOL loadedA=(ctxEventsA>=1&&visibleQueue.count>=1&&dualContacts.count>=1&&nonSelfContactsA>=1&&contactsCliOK&&titleMatchedA);
+
+ // Type an unsent draft in Account A
+ reply.string=@"账号A未发送的私密报价草稿999";
+ msg.string=@"账号A暂存输入文本";
+ [w.contentView layoutSubtreeIfNeeded];
+ [w displayIfNeeded];
+ NSRect wr=w.contentView.bounds;
+ NSBitmapImageRep *repA=[w.contentView bitmapImageRepForCachingDisplayInRect:wr];
+ [w.contentView cacheDisplayInRect:wr toBitmapImageRep:repA];
+ BOOL savedA=[[repA representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[outDir stringByAppendingPathComponent:@"before_switch_account_a.png"] atomically:YES];
+
+ // Switch to empty Account B -> verify 100% wipe of chat, contacts, drafts, title, inspector!
+ NSDictionary *swB=runAccountBridgeAction(@{@"action":@"switch-account",@"account_uuid":acctB[@"account_uuid"],@"confirmed":@YES,@"allow_unverified_readonly":@YES,@"skip_identity_probe":@YES});
+ if(![swB[@"ok"] boolValue]){fprintf(stderr,"FAIL: switch to B failed\n");return NO;}
+ [accountCtrl applyStatusSnapshot:swB[@"status"] notifyParent:YES];
+ [w.contentView layoutSubtreeIfNeeded];
+ [w displayIfNeeded];
+ NSBitmapImageRep *repB=[w.contentView bitmapImageRepForCachingDisplayInRect:wr];
+ [w.contentView cacheDisplayInRect:wr toBitmapImageRep:repB];
+ BOOL savedB=[[repB representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[outDir stringByAppendingPathComponent:@"after_switch_account_b.png"] atomically:YES];
+
+ BOOL anyAInB=NO;
+ for(NSDictionary *c in dualContacts){
+  NSString *nm=[c[@"name"] isKindOfClass:NSString.class]?c[@"name"]:@"";
+  NSString *dnm=[c[@"display_name"] isKindOfClass:NSString.class]?c[@"display_name"]:@"";
+  for(NSString *an in nonSelfNamesA){
+   if([nm isEqualToString:an]||[dnm isEqualToString:an])anyAInB=YES;
+  }
+  if(firstRoomTitleA.length&&([nm containsString:firstRoomTitleA]||[dnm containsString:firstRoomTitleA]))anyAInB=YES;
+ }
+ BOOL titleAWiped=(!firstRoomTitleA.length||![titleLine.stringValue containsString:firstRoomTitleA]);
+ BOOL wipedB=(visibleQueue.count==0&&!anyAInB&&currentRoomEvents.count==0&&
+              contactTimeline.count==0&&drafts.count==0&&edits.count==0&&
+              reply.string.length==0&&msg.string.length==0&&titleAWiped&&
+              [w.title containsString:@"验收账号B"]);
+
+ // Verify backup, list, restore, archive lifecycle via bridge
+ NSDictionary *bkA=runAccountBridgeAction(@{@"action":@"backup-account",@"account_uuid":acctA[@"account_uuid"],@"label":@"ui_e2e"});
+ NSDictionary *lbA=runAccountBridgeAction(@{@"action":@"list-backups",@"account_uuid":acctA[@"account_uuid"]});
+ NSArray *baks=[lbA[@"backups"] isKindOfClass:NSArray.class]?lbA[@"backups"]:@[];
+ NSDictionary *rsA=baks.count?runAccountBridgeAction(@{@"action":@"restore-account",@"account_uuid":acctA[@"account_uuid"],@"backup_path":baks.firstObject[@"path"],@"confirmed":@YES}):@{@"ok":@NO};
+ NSDictionary *arB=runAccountBridgeAction(@{@"action":@"archive-account",@"account_uuid":acctB[@"account_uuid"],@"confirmed":@YES});
+ BOOL lifecycleOK=([bkA[@"ok"] boolValue]&&baks.count>=1&&[rsA[@"ok"] boolValue]&&[rsA[@"restore"][@"account_status"] isEqualToString:@"PAUSED"]&&[arB[@"ok"] boolValue]&&[arB[@"account"][@"account_status"] isEqualToString:@"ARCHIVED"]);
+
+ // P1-02: Verify ALL 5 global stop alert classifications (never report success when unconfirmed!)
+ NSDictionary *gOk=classifyGlobalStopResult(@{@"ok":@YES,@"global_stop_active":@YES,@"partial_failure":@NO,@"status":@{@"global_emergency_stop":@{@"active":@YES}}});
+ NSDictionary *gPart=classifyGlobalStopResult(@{@"ok":@NO,@"global_stop_active":@YES,@"partial_failure":@YES,@"pending_cleanup_count":@2,@"status":@{@"global_emergency_stop":@{@"active":@YES}}});
+ NSDictionary *gFail=classifyGlobalStopResult(@{@"ok":@NO,@"global_stop_active":@NO,@"partial_failure":@NO,@"error":@"disk_io_error"});
+ NSDictionary *gTo=classifyGlobalStopResult(@{@"ok":@NO,@"error_code":@"timeout",@"error":@"timeout"});
+ NSDictionary *gUnav=classifyGlobalStopResult(@{@"ok":@NO,@"error_code":@"bridge_unavailable",@"error":@"missing"});
+ BOOL globalStopAlertsOK=(
+  [gOk[@"outcome"] isEqualToString:@"success"]&&
+  [gPart[@"outcome"] isEqualToString:@"partial_failure"]&&
+  [gFail[@"outcome"] isEqualToString:@"complete_failure"]&&![gFail[@"title"] containsString:@"已激活"]&&
+  [gTo[@"outcome"] isEqualToString:@"timeout"]&&![gTo[@"title"] containsString:@"已激活"]&&
+  [gUnav[@"outcome"] isEqualToString:@"bridge_unavailable"]&&![gUnav[@"title"] containsString:@"已激活"]
+ );
+
+ // Refresh Account Manager panel after lifecycle ops and save updated panel screenshot
+ [accountCtrl refreshStatus];
+ [ap.contentView layoutSubtreeIfNeeded];
+ [ap displayIfNeeded];
+ NSBitmapImageRep *apRep2=[ap.contentView bitmapImageRepForCachingDisplayInRect:apr];
+ [ap.contentView cacheDisplayInRect:apr toBitmapImageRep:apRep2];
+ [[apRep2 representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[outDir stringByAppendingPathComponent:@"account_manager_after_ops.png"] atomically:YES];
+
+ BOOL allOK=controlsOK&&savedPanel&&loadedA&&savedA&&wipedB&&savedB&&lifecycleOK&&globalStopAlertsOK;
+ printf("account_ui_e2e_ok=%d controls=%d loadedA=%d (ctx_events_a=%ld queue_a=%lu contacts_a=%lu non_self_a=%ld contacts_cli_a=%d title_matched_a=%d) wipedB=%d lifecycle=%d global_stop_ui_alerts_ok=%d savedPanel=%d savedA=%d savedB=%d titleA_wiped=%d reply_len=%lu queueB=%lu contactsB=%lu\n",
+  allOK,controlsOK,loadedA,(long)ctxEventsA,(unsigned long)queueCountA,(unsigned long)contactsCountA,
+  (long)nonSelfContactsA,contactsCliOK,titleMatchedA,wipedB,lifecycleOK,globalStopAlertsOK,
+  savedPanel,savedA,savedB,titleAWiped,(unsigned long)reply.string.length,
+  (unsigned long)visibleQueue.count,(unsigned long)dualContacts.count);
+ fflush(stdout);
+ return allOK;
 }
 -(BOOL)captureScreenshotsToDir:(NSString*)outDir{
  [NSFileManager.defaultManager createDirectoryAtPath:outDir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -3626,6 +4058,7 @@ static NSArray *filter395(NSArray *card,NSString *name){
 }
 -(void)applicationDidFinishLaunching:(NSNotification*)n{
  NSArray<NSString*> *launchArgs=NSProcessInfo.processInfo.arguments;
+ if(![self acquireSingleFormalInstanceLock:launchArgs]){_exit(0);}
  [self writeWorkbenchRuntimeMeta:[launchArgs containsObject:@"--start-hidden"]];
  NSMenu *bar=[NSMenu new],*app=[NSMenu new],*viewMenu=[NSMenu new],*edit=[NSMenu new];
  [bar addItemWithTitle:@"信笺助手" action:NULL keyEquivalent:@""].submenu=app;
@@ -3638,7 +4071,8 @@ static NSArray *filter395(NSArray *card,NSString *name){
  [[app insertItemWithTitle:@"一键真实 GPT 隔离验收…" action:@selector(openOneClickAcceptance:) keyEquivalent:@"" atIndex:3] setTarget:self];
  [[app insertItemWithTitle:@"历史核对…" action:@selector(reviewHistory:) keyEquivalent:@"" atIndex:3] setTarget:self];
  [[app insertItemWithTitle:@"同步管理…" action:@selector(openSyncManager:) keyEquivalent:@"y" atIndex:0] setTarget:self];
- [[app insertItemWithTitle:@"联系人管理…" action:@selector(openContacts:) keyEquivalent:@"k" atIndex:0] setTarget:self];
+ [[app insertItemWithTitle:@"账号管理中心…" action:@selector(openAccountManager:) keyEquivalent:@"g" atIndex:0] setTarget:self];
+ [[app insertItemWithTitle:@"联系人管理…" action:@selector(openContacts:) keyEquivalent:@"k" atIndex:1] setTarget:self];
  [bar addItemWithTitle:@"视图" action:NULL keyEquivalent:@""].submenu=viewMenu;
  [[viewMenu addItemWithTitle:@"会话视图" action:@selector(switchToConversationsView:) keyEquivalent:@"1"] setTarget:self];
  [[viewMenu addItemWithTitle:@"联系人视图" action:@selector(switchToContactsView:) keyEquivalent:@"2"] setTarget:self];
@@ -3659,7 +4093,7 @@ static NSArray *filter395(NSArray *card,NSString *name){
  w.releasedWhenClosed=NO;
  w.delegate=self;
  NSDictionary *build=NSBundle.mainBundle.infoDictionary;
- w.title=@"信笺助手 4.0";
+ w.title=[NSString stringWithFormat:@"信笺助手 %@",build[@"CFBundleShortVersionString"]?:@"4.1"];
  w.backgroundColor=xjBgWindow();
  NSView *root=w.contentView;
  roomLoadedLimit=80;contactLoadedLimit=80;inspectorHidden=NO;
@@ -3669,6 +4103,7 @@ static NSArray *filter395(NSArray *card,NSString *name){
  navDiv=[[ThemedView alloc]initWithFrame:NSZeroRect];navDiv.wantsLayer=YES;((ThemedView*)navDiv).bgColor=xjBorderColor();[navRail addSubview:navDiv];
  navConvBtn=[self button:@"消息" action:@selector(switchToConversationsView:)];navConvBtn.bezelStyle=NSBezelStyleRecessed;navConvBtn.font=[NSFont systemFontOfSize:12 weight:NSFontWeightMedium];[navRail addSubview:navConvBtn];
  navContactBtn=[self button:@"联系人" action:@selector(switchToContactsView:)];navContactBtn.bezelStyle=NSBezelStyleRecessed;navContactBtn.font=[NSFont systemFontOfSize:12 weight:NSFontWeightMedium];[navRail addSubview:navContactBtn];
+ navAccountBtn=[self button:@"账号" action:@selector(openAccountManager:)];navAccountBtn.bezelStyle=NSBezelStyleRecessed;navAccountBtn.font=[NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];navAccountBtn.contentTintColor=NSColor.systemBlueColor;[navRail addSubview:navAccountBtn];
  navUnassignedBtn=[self button:@"待确认" action:@selector(openUnassignedFromMain:)];navUnassignedBtn.hidden=YES;[navRail addSubview:navUnassignedBtn];
  navManageBtn=[self button:@"管理" action:@selector(openContacts:)];navManageBtn.hidden=YES;[navRail addSubview:navManageBtn];
  navSyncBtn=[self button:@"同步" action:@selector(openSyncManager:)];navSyncBtn.hidden=YES;[navRail addSubview:navSyncBtn];
@@ -3780,6 +4215,16 @@ static NSArray *filter395(NSArray *card,NSString *name){
  model=[NSTextField textFieldWithString:[NSUserDefaults.standardUserDefaults stringForKey:@"model"]?:@"gpt-6.3-astra"];[self add:model];key=[NSSecureTextField new];key.placeholderString=@"WandAPI 密钥";[self add:key];save=[NSButton checkboxWithTitle:@"成功后存入钥匙串" target:nil action:NULL];[self row:@[save,[self button:@"清除已存密钥" action:@selector(clearKey:)]]];[self add:[self button:@"打开正式 AI 服务设置中心…" action:@selector(openAISettings:)]];[self add:[NSTextField labelWithString:@"AI 起草内容 · 可先修改或脱敏"]];msg=[self editor];[NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
  archive39=[NSMutableDictionary dictionary];
  if(![self isUITestMode]){
+  BOOL startupOK=[self runAccountStartupRecoveryBeforeBusiness];
+  NSDictionary *acctSnap=runAccountBridgeAction(@{@"action":@"status"});
+  if([acctSnap isKindOfClass:NSDictionary.class]&&[acctSnap[@"multi_account_initialized"] boolValue]){
+   activeAccountStatus=acctSnap;
+   NSString *adbp=[acctSnap[@"active_db_path"] isKindOfClass:NSString.class]?acctSnap[@"active_db_path"]:@"";
+   gActiveAccountDBPath=adbp.length?adbp:nil;
+   NSString *pill=[acctSnap[@"pill_text"] isKindOfClass:NSString.class]?acctSnap[@"pill_text"]:@"";
+   NSString *pvNow=NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]?:@"4.1";
+   if(pill.length)w.title=[NSString stringWithFormat:@"信笺助手 %@ · %@",pvNow,pill];
+  }
   NSDictionary *saved=load40(file39());
   if(!saved)status.stringValue=@"数据库未打开，请检查 数据盘";
   [self reloadRoomsMeta];
@@ -3791,8 +4236,19 @@ static NSArray *filter395(NSArray *card,NSString *name){
   subtitle.stringValue=runtimeStatusText();
   [NSTimer scheduledTimerWithTimeInterval:2 target:self selector:@selector(refreshHistoryFromDB) userInfo:nil repeats:YES];
   [self setupMenuBarStatusItem];
-  [self runAutopilotAction:@"autopilotBootstrap"];
-  [NSTimer scheduledTimerWithTimeInterval:5 target:self selector:@selector(refreshAutopilotStatusTimer:) userInfo:nil repeats:YES];
+  NSArray<NSString*> *launchArgs=NSProcessInfo.processInfo.arguments;
+  BOOL isAutomatedTestMode=NO;
+  for(NSString *la in launchArgs){
+   if([la hasPrefix:@"--capture-"]||[la hasSuffix:@"-test"]||[la isEqualToString:@"--sandbox-acceptance-mode"]){isAutomatedTestMode=YES;break;}
+  }
+  if(startupOK&&!isAutomatedTestMode){
+   [self runAutopilotAction:@"autopilotBootstrap"];
+   [NSTimer scheduledTimerWithTimeInterval:5 target:self selector:@selector(refreshAutopilotStatusTimer:) userInfo:nil repeats:YES];
+  }else if(!startupOK){
+   NSInteger pcnt=[lastStartupRecoveryReport[@"pending_cleanup_count"] integerValue];
+   hint.stringValue=[NSString stringWithFormat:@"⛔ 启动恢复未完成（待清理 %ld 个账号），已禁止进入业务态",(long)pcnt];
+   status.stringValue=hint.stringValue;
+  }
  }
  NSArray<NSString*> *args=NSProcessInfo.processInfo.arguments;
  BOOL startHidden=[args containsObject:@"--start-hidden"];
@@ -3809,6 +4265,11 @@ static NSArray *filter395(NSArray *card,NSString *name){
   if(visibleQueue.count){[list selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];[self tableViewSelectionDidChange:nil];}
   [self reloadAssistantForCurrentRoom];
   status.stringValue=@"已进入隔离真实 GPT 验收沙盒（4 条虚构报价对话 · 零真实聊天）。请点击右侧「云端起草」确认 1 次真实调用完成验收。";
+ }
+ NSUInteger acctE2EIdx=[args indexOfObject:@"--account-ui-e2e-test"];
+ if(acctE2EIdx!=NSNotFound&&acctE2EIdx+1<args.count){
+  BOOL ok=[self runAccountUIE2ETestToDir:args[acctE2EIdx+1]];
+  exit(ok?0:1);
  }
  NSUInteger ssIdx=[args indexOfObject:@"--capture-screenshot"];
  if(ssIdx!=NSNotFound&&ssIdx+1<args.count){BOOL ok=[self captureScreenshotsToDir:args[ssIdx+1]];exit(ok?0:1);}
@@ -3880,6 +4341,16 @@ static NSArray *filter395(NSArray *card,NSString *name){
  }
  if([args containsObject:@"--contacts-ui-test"]){
   if(!isSafeIsolatedTestDB()){fprintf(stderr,"REFUSED: --contacts-ui-test requires isolated temp DB\n");exit(2);}
+  if(!contactsDBPath().length&&[activeAccountStatus[@"accounts"] isKindOfClass:NSArray.class]){
+   NSArray *accts=activeAccountStatus[@"accounts"];
+   NSDictionary *pick=nil;
+   for(NSDictionary *a in accts){if([a[@"events_count"] integerValue]>0){pick=a;break;}}
+   if(!pick&&accts.count)pick=accts.firstObject;
+   if(pick&&[pick[@"account_uuid"] isKindOfClass:NSString.class]){
+    NSDictionary *sw=runAccountBridgeAction(@{@"action":@"switch-account",@"account_uuid":pick[@"account_uuid"],@"confirmed":@YES,@"allow_unverified_readonly":@YES});
+    if([sw[@"ok"] boolValue]&&sw[@"status"])[self applyAccountContextSnapshot:sw[@"status"]];
+   }
+  }
   [self openContacts:nil];BOOL ok=[contactsCtrl runSmokeTest];exit(ok?0:1);
  }
  if([args containsObject:@"--refresh-test"]){printf("refresh_test_enter\n");fflush(stdout);[queue removeAllObjects];historyStampValue=@"old";[self refreshHistoryFromDB];printf("refresh_test_queue=%lu\n",(unsigned long)queue.count);fflush(stdout);exit(0);}
@@ -4302,4 +4773,4 @@ static NSArray *filter395(NSArray *card,NSString *name){
  }] resume];
 }
 @end
-int main(){@autoreleasepool{if([NSProcessInfo.processInfo.arguments containsObject:@"--probe-read"]){[NSApplication sharedApplication];if(!AXIsProcessTrusted()){puts("authorization required");return 0;}NSDictionary *d=observeDD();NSUInteger mine=0,bots=0;for(NSDictionary *m in d[@"rows"]){mine+=[m[@"own"] boolValue];bots+=botName(m[@"sender"]);}printf("rows=%lu own=%lu bots=%lu cards=%lu reason=%s\n",(unsigned long)[d[@"rows"] count],(unsigned long)mine,(unsigned long)bots,(unsigned long)contactCards(d).count,d?"ok":ddReason.UTF8String);return 0;}NSApplication *app=NSApplication.sharedApplication;static Desk *desk;desk=[Desk new];app.delegate=desk;[app setActivationPolicy:NSApplicationActivationPolicyRegular];[app run];}return 0;}
+int main(){setenv("PYTHONDONTWRITEBYTECODE","1",1);@autoreleasepool{if([NSProcessInfo.processInfo.arguments containsObject:@"--probe-read"]){[NSApplication sharedApplication];if(!AXIsProcessTrusted()){puts("authorization required");return 0;}NSDictionary *d=observeDD();NSUInteger mine=0,bots=0;for(NSDictionary *m in d[@"rows"]){mine+=[m[@"own"] boolValue];bots+=botName(m[@"sender"]);}printf("rows=%lu own=%lu bots=%lu cards=%lu reason=%s\n",(unsigned long)[d[@"rows"] count],(unsigned long)mine,(unsigned long)bots,(unsigned long)contactCards(d).count,d?"ok":ddReason.UTF8String);return 0;}NSApplication *app=NSApplication.sharedApplication;static Desk *desk;desk=[Desk new];app.delegate=desk;[app setActivationPolicy:NSApplicationActivationPolicyRegular];[app run];}return 0;}

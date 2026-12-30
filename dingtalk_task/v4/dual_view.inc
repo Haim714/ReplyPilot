@@ -189,13 +189,19 @@ static NSView *avatarView(NSView *parent, NSString *name, NSString *avatarPath, 
 }
 
 static BOOL isSafeIsolatedTestDB(void){
- // P1-04: Strictly refuse any write-capable UI test unless XINJIAN_CONTACTS_DB explicitly points to an isolated temp DB!
- NSString *env=NSProcessInfo.processInfo.environment[@"XINJIAN_CONTACTS_DB"];
- if(!env.length)return NO;
- NSString *resolved=[[env stringByExpandingTildeInPath] stringByStandardizingPath];
+ // P1-04 & P1 #6: Strictly refuse any write-capable UI test against official production storage,
+ // while supporting BOTH legacy XINJIAN_CONTACTS_DB and multi-account XINJIAN_DATA_ROOT in temp dirs!
+ NSString *envDB=NSProcessInfo.processInfo.environment[@"XINJIAN_CONTACTS_DB"];
+ NSString *envRoot=NSProcessInfo.processInfo.environment[@"XINJIAN_DATA_ROOT"];
+ NSString *target=envDB.length?envDB:envRoot;
+ if(!target.length)return NO;
+ NSString *resolved=[[target stringByExpandingTildeInPath] stringByStandardizingPath];
  // Block official production storage directory unconditionally
- if([resolved.stringByResolvingSymlinksInPath hasPrefix:[rpDatabaseRoot().stringByResolvingSymlinksInPath stringByAppendingString:@"/"]])return NO;
- if([resolved.lastPathComponent isEqualToString:rpDatabasePath().lastPathComponent])return NO;
+ NSString *real=resolved.stringByResolvingSymlinksInPath;
+ NSString *prod=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ReplyPilot"].stringByResolvingSymlinksInPath;
+ if([real isEqual:prod]||[real hasPrefix:[prod stringByAppendingString:@"/"]])return NO;
+ if([real hasPrefix:[rpDatabaseRoot().stringByResolvingSymlinksInPath stringByAppendingString:@"/"]])return NO;
+ if([real.lastPathComponent isEqualToString:rpDatabasePath().lastPathComponent])return NO;
  // Require temp directory OR explicit opt-in env var
  BOOL inTemp=([resolved hasPrefix:@"/tmp/"]||[resolved hasPrefix:@"/private/tmp/"]||
               [resolved hasPrefix:@"/var/folders/"]||[resolved hasPrefix:@"/private/var/folders/"]||

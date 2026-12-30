@@ -81,11 +81,19 @@ int main(int argc,char **argv){@autoreleasepool{
  BOOL allowNative=argc==2&&!strcmp(argv[1],"--native-readonly");
  if(argc!=1&&!allowNative)return 3;
  NSDictionary *d=observeDD();
- if(allowNative&&!d&&[ddReason containsString:@"没有提供聊天网页"])d=ntObserve();
+ // 4074 P0-01: try the feature-based native chat-window reader on ANY DD failure,
+ // not just "没有提供聊天网页". Auxiliary windows are filtered by ntPage() itself.
+ if(allowNative&&!d)d=ntObserve(nil);
  id web=d[@"web"];NSString *room=d[@"room"];
  if(!web||!room.length||[room containsString:@"未核实"]){
   NSString *stage=diagnoseStage(web,room);
-  NSString *diag=[NSString stringWithFormat:@"web=%d|room=%lu|hdr=%@|why=%d",web!=nil,(unsigned long)room.length,lastHeaderDiag?:@"",(int)(ddReason.length)];
+  if(allowNative&&ntObserveReason.length){
+   if([ntObserveReason isEqualToString:@"window_minimized"])stage=@"window_minimized";
+   else if([ntObserveReason isEqualToString:@"non_chat_page"])stage=@"non_chat_page";
+   else if([ntObserveReason isEqualToString:@"app_not_running"])stage=@"app_not_running";
+   else stage=@"session_ambiguous"; // multiple real chat windows -> pause, never kill the listener
+  }
+  NSString *diag=[NSString stringWithFormat:@"web=%d|room=%lu|hdr=%@|why=%d|nt=%@",web!=nil,(unsigned long)room.length,lastHeaderDiag?:@"",(int)(ddReason.length),ntObserveReason?:@""];
   fprintf(stderr,"{\"stage\":\"%s\",\"diag\":\"%s\"}\n",stage.UTF8String,diag.UTF8String);
   return 4;
  }

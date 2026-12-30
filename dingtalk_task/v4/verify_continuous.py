@@ -160,10 +160,13 @@ class Turns(unittest.TestCase):
         with self.db:
             self.db.execute("UPDATE inbox_draft_jobs SET status='draft_ready' WHERE tail=6")
             self.db.execute("UPDATE ai_reply_drafts SET is_mock=0,request_key='fixture' WHERE id=?",(draft,))
-        # Build 4052 #1 / Build 4053 #6: High-risk drafts MUST NEVER enter auto-send even in expanded dialogue!
+        # Build 4076: Approved R2 daily discussion ('想聊聊这份材料') now resolves cleanly to 'medium' (not 'high')
+        # so it passes auto-send directly, while an explicit 'high' draft STILL NEVER enters auto-send!
+        self.assertIn(output, ('low', 'medium'), f'Approved R2 discussion draft should not inflate to high: {output} {codes}')
+        self.assertIsNotNone(sr.candidate(self.db,1,self.now+41))
+        with self.db:
+            self.db.execute("UPDATE ai_reply_drafts SET risk_level='high' WHERE id=?",(draft,))
         self.assertIsNone(sr.candidate(self.db,1,self.now+41))
-        # Clean non-high-risk ('medium'/'low', empty risk codes) R2 dialogue draft passes auto-send candidate,
-        # and STILL blocks immediately if decision_risks contains a non-discussion code like sync_incomplete_or_gap!
         with self.db:
             self.db.execute("UPDATE ai_reply_drafts SET risk_level='medium', risk_codes_json='[]' WHERE id=?",(draft,))
         self.assertIsNotNone(sr.candidate(self.db,1,self.now+41))

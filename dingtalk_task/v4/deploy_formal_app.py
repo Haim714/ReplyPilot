@@ -6,6 +6,7 @@ background worker, and build_version.py stay strictly synchronized — NEVER lea
 desktop binary running silently after an overwrite, NEVER creating duplicate apps, NEVER
 changing CFBundleIdentifier (app.replypilot.desktop), NEVER touching 信笺监听服务.app or WandDraft.
 """
+import config as rp_config
 import argparse
 import hashlib
 import json
@@ -16,7 +17,6 @@ import sqlite3
 import subprocess
 import sys
 import time
-import config as rp_config
 from pathlib import Path
 
 V4_DIR = Path(__file__).resolve().parent
@@ -60,13 +60,59 @@ def _pid_alive(pid):
         return False
 
 
+def _proc_pidpath(pid):
+    """Return full UTF-8 executable path for `pid` on macOS via libproc (immune to ps UTF-8 escaping)."""
+    import ctypes
+    try:
+        libproc = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+        buf = ctypes.create_string_buffer(4096)
+        n = libproc.proc_pidpath(ctypes.c_int(int(pid)), buf, ctypes.c_uint32(4096))
+        if n > 0:
+            return buf.value.decode('utf-8', errors='replace')
+    except Exception:
+        pass
+    return ''
+
+
+def list_running_workbench_pids(app_bundle=None):
+    """P0-03: Enumerate ALL running processes executing the formal Workbench binary."""
+    bundle = Path(app_bundle) if app_bundle else APP_BUNDLE
+    target_exec = str((bundle / 'Contents' / 'MacOS' / '信笺助手').resolve())
+    pids = []
+    try:
+        out = subprocess.check_output(['/bin/ps', '-axo', 'pid='], text=True, timeout=5)
+        for line in out.splitlines():
+            s = line.strip()
+            if not s.isdigit():
+                continue
+            pid = int(s)
+            if pid == os.getpid():
+                continue
+            ep = _proc_pidpath(pid)
+            if not ep:
+                continue
+            try:
+                if str(Path(ep).resolve()) == target_exec or ep == target_exec:
+                    pids.append(pid)
+            except OSError:
+                if ep == target_exec:
+                    pids.append(pid)
+    except Exception:
+        pass
+    # Fallback: include runtime json PID if alive and not already listed
+    wb = read_running_workbench_info()
+    if wb.get('running') and wb.get('pid') and int(wb['pid']) not in pids:
+        pids.append(int(wb['pid']))
+    return sorted(set(pids))
+
+
 def read_disk_app_info(app_bundle=None):
     bundle = Path(app_bundle) if app_bundle else APP_BUNDLE
-    plist_p = bundle / 'Contents' / 'Info.plist'
-    exec_p = bundle / 'Contents' / 'MacOS' / '信笺助手'
+    plist_p = bundle / 'Contents/Info.plist'
+    exec_p = bundle / 'Contents/MacOS/信笺助手'
     out = {
         'bundle_path': str(bundle),
-        'product_version': '4.0',
+        'product_version': str(getattr(bv, 'PRODUCT_VERSION', '4.1')),
         'disk_installed_build': '',
         'disk_build_time': '',
         'bundle_id': '',
@@ -77,7 +123,7 @@ def read_disk_app_info(app_bundle=None):
         try:
             with plist_p.open('rb') as f:
                 pl = plistlib.load(f)
-            out['product_version'] = str(pl.get('CFBundleShortVersionString') or '4.0')
+            out['product_version'] = str(pl.get('CFBundleShortVersionString') or getattr(bv, 'PRODUCT_VERSION', '4.1'))
             out['disk_installed_build'] = str(pl.get('CFBundleVersion') or '')
             out['disk_build_time'] = str(pl.get('XJBuildTime') or '')
             out['bundle_id'] = str(pl.get('CFBundleIdentifier') or '')
@@ -154,20 +200,29 @@ def collect_version_details(health=None, *, app_bundle=None, runtime_file=None):
 
     if not needs_restart and cur_logic:
         summary_zh += f" · 逻辑 {cur_logic}/{cur_fp}"
+    wb_pids = list_running_workbench_pids(app_bundle)
+    duplicate_wb = len(wb_pids) > 1
+    expected_prod_ver = str(getattr(bv, 'PRODUCT_VERSION', '4.1'))
+    prod_ver_matches = (disk['product_version'] == expected_prod_ver)
     return {
         'ok': True,
         'product_version': disk['product_version'],
+        'expected_product_version': expected_prod_ver,
+        'product_version_matches': prod_ver_matches,
         'code_build_version': code_build,
         'disk_installed_build': disk_build,
         'disk_build_time': disk['disk_build_time'],
         'disk_executable_sha256': disk['disk_executable_sha256'],
         'bundle_id': disk['bundle_id'],
-        'workbench_running': wb['running'],
-        'workbench_pid': wb['pid'],
+        'workbench_running': wb['running'] or bool(wb_pids),
+        'workbench_pid': wb['pid'] or (wb_pids[0] if wb_pids else None),
+        'workbench_running_pids': wb_pids,
+        'workbench_instance_count': len(wb_pids),
+        'duplicate_workbench_detected': duplicate_wb,
         'workbench_running_build': wb['running_build'],
         'workbench_build_time': wb['build_time'],
         'workbench_started_at': wb['started_at'],
-        'workbench_matches_disk': wb_matches_disk,
+        'workbench_matches_disk': bool(wb_matches_disk and not duplicate_wb and prod_ver_matches),
         'worker_pid': h.get('pid'),
         'host_pid': h.get('host_pid'),
         'worker_running_build': worker_build,
@@ -177,14 +232,16 @@ def collect_version_details(health=None, *, app_bundle=None, runtime_file=None):
         'worker_loaded_logic_build': worker_logic,
         'worker_loaded_source_fingerprint': worker_fp,
         'worker_logic_matches_source': worker_logic_matches_source,
-        'needs_restart': needs_restart,
-        'all_consistent': all_consistent,
+        'needs_restart': bool(needs_restart or duplicate_wb or not prod_ver_matches),
+        'all_consistent': bool(all_consistent and not duplicate_wb and prod_ver_matches),
         'summary_zh': summary_zh,
     }
 
 
-def gracefully_quit_running_workbench(timeout_sec=6.0):
-    """Gracefully ask any running desktop 信笺助手.app to save state and quit (NEVER touches listener host!)."""
+def gracefully_quit_running_workbench(timeout_sec=8.0, *, app_bundle=None):
+    """P0-03: Gracefully ask ALL running desktop 信笺助手.app instances to save state and quit
+    (NEVER touches listener host, NEVER leaves stale duplicate processes holding old DBs!)."""
+    import signal
     try:
         subprocess.run(
             ['/usr/bin/osascript', '-e', f'if application id "{BUNDLE_ID}" is running then tell application id "{BUNDLE_ID}" to quit'],
@@ -192,13 +249,25 @@ def gracefully_quit_running_workbench(timeout_sec=6.0):
         )
     except Exception:
         pass
-    deadline = time.time() + float(timeout_sec)
+    deadline = time.time() + min(3.0, float(timeout_sec) / 2.0)
     while time.time() < deadline:
-        wb = read_running_workbench_info()
-        if not wb['running']:
+        if not list_running_workbench_pids(app_bundle):
             return True
         time.sleep(0.25)
-    return not read_running_workbench_info()['running']
+
+    # Gracefully send SIGTERM to any remaining duplicate/older formal Workbench PIDs
+    rem = list_running_workbench_pids(app_bundle)
+    for pid in rem:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline2 = time.time() + max(2.0, float(timeout_sec) / 2.0)
+    while time.time() < deadline2:
+        if not list_running_workbench_pids(app_bundle):
+            return True
+        time.sleep(0.25)
+    return not list_running_workbench_pids(app_bundle)
 
 
 def backup_before_deploy():
@@ -206,8 +275,15 @@ def backup_before_deploy():
     bdir = rp_config.DATA_HOME / 'Backups' / f'deploy_pre{bv.CODE_BUILD_VERSION}_{stamp}'
     bdir.mkdir(parents=True, exist_ok=True)
     if APP_BUNDLE.is_dir():
-        shutil.copytree(APP_BUNDLE, bdir / '信笺助手.app', symlinks=True)
-    db_p = config.db_path()
+        zip_path = bdir / 'workbench.zip'
+        subprocess.run(
+            ['/usr/bin/ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', str(APP_BUNDLE), str(zip_path)],
+            check=True,
+        )
+    try:
+        db_p = config.db_path()
+    except Exception:
+        db_p = (rp_config.DB_ROOT / rp_config.db_name())
     if db_p.is_file():
         scon = sqlite3.connect(db_p.as_uri() + '?mode=ro', uri=True, timeout=5)
         dcon = sqlite3.connect(str(bdir / db_p.name))
@@ -218,7 +294,84 @@ def backup_before_deploy():
     return str(bdir)
 
 
+def sync_formal_runtime_bundle(app_bundle=None):
+    """P1 #8: Copy a clean, self-contained formal runtime (all production .py modules + helper binaries)
+    into `<app_bundle>/Contents/Resources/runtime` so the deployed formal app runs independently
+    of edits in the dev source directory."""
+    bundle = Path(app_bundle) if app_bundle else APP_BUNDLE
+    runtime_dir = bundle / 'Contents' / 'Resources' / 'runtime'
+    stage_dir = bundle / 'Contents' / 'Resources' / '.runtime-stage'
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    deployed_files = {}
+    # 1) Copy all formal Python runtime modules (exclude dev tests / scratch)
+    for pyf in sorted(V4_DIR.glob('*.py')):
+        name = pyf.name
+        if name.startswith('verify_') or name.startswith('test_'):
+            continue
+        dst = stage_dir / name
+        shutil.copy2(pyf, dst)
+        deployed_files[name] = _sha256_file(dst)
+
+    # 1b) Copy required schema & resource files (fixes P0 #1 FileNotFoundError on schema.sql!)
+    required_resources = ('schema.sql',)
+    for rname in required_resources:
+        rp = V4_DIR / rname
+        if not rp.is_file():
+            raise FileNotFoundError(f'缺少正式运行时必需资源文件: {rp}')
+        dst = stage_dir / rname
+        shutil.copy2(rp, dst)
+        deployed_files[rname] = _sha256_file(dst)
+
+    # 2) Copy ALL required native helper binaries referenced by production modules
+    helper_names = (
+        'WandDraft', 'window_probe', 'dingtalk_send_bridge', 'passive_reader',
+        'native_table_reader', 'native_sidebar', 'dingtalk_focus_helper',
+        'review_popup_helper', 'session_probe', 'session_switch',
+        'platform_identity_probe', 'bg_ops_bridge', 'bottom_geometry_probe',
+        'chat_scroll', 'extra_windows_reader', 'history_cursor', 'history_step',
+        'idle_seconds', 'notification_probe', 'passive_overlap', 'restore_nav',
+        'review_composer', 'review_popup', 'window_recovery', 'axattrs', 'axtext',
+    )
+    for hname in helper_names:
+        hp = V4_DIR / hname
+        if hp.is_file() and os.access(str(hp), os.X_OK):
+            dst = stage_dir / hname
+            shutil.copy2(hp, dst)
+            os.chmod(dst, 0o755)
+            deployed_files[hname] = _sha256_file(dst)
+
+    # P0 #1: Verify critical bundled dependencies before promoting runtime_dir
+    critical_required = (
+        'schema.sql', 'config.py', 'sync.py', 'unified.py', 'contacts.py',
+        'account_registry.py', 'account_context.py', 'account_guard.py',
+        'account_storage.py', 'account_switch.py', 'account_ui_bridge.py',
+        'ai_assistant.py', 'memory_engine.py', 'background_sync.py',
+    )
+    missing_crit = [c for c in critical_required if c not in deployed_files]
+    if missing_crit:
+        raise RuntimeError(f'正式运行时打包缺少关键依赖: {missing_crit}')
+
+    manifest = {
+        'deployed_at': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
+        'product_version': str(getattr(bv, 'PRODUCT_VERSION', '4.1')),
+        'code_build_version': str(bv.CODE_BUILD_VERSION),
+        'logic_build_version': str(getattr(bv, 'LOGIC_BUILD_VERSION', bv.CODE_BUILD_VERSION)),
+        'source_fingerprint': bv.source_fingerprint() if hasattr(bv, 'source_fingerprint') else '',
+        'file_count': len(deployed_files),
+        'files_sha256': deployed_files,
+    }
+    (stage_dir / 'runtime_manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+    if runtime_dir.exists():
+        shutil.rmtree(runtime_dir)
+    os.replace(stage_dir, runtime_dir)
+    return {'runtime_dir': str(runtime_dir), 'file_count': len(deployed_files), 'source_fingerprint': manifest['source_fingerprint']}
+
+
 def compile_and_sign_app():
+    prod_ver = str(getattr(bv, 'PRODUCT_VERSION', '4.1'))
     build_ver = str(bv.CODE_BUILD_VERSION)
     build_time = time.strftime('%Y-%m-%d %H:%M')
     cmd_cc = [
@@ -228,15 +381,20 @@ def compile_and_sign_app():
         str(V4_DIR / 'workbench4.m'), '-o', str(APP_EXEC),
     ]
     subprocess.run(cmd_cc, check=True)
+    rt_info = sync_formal_runtime_bundle(APP_BUNDLE)
+    subprocess.run(['plutil', '-replace', 'CFBundleShortVersionString', '-string', prod_ver, str(APP_PLIST)], check=True)
     subprocess.run(['plutil', '-replace', 'CFBundleVersion', '-string', build_ver, str(APP_PLIST)], check=True)
     subprocess.run(['plutil', '-replace', 'XJBuildTime', '-string', build_time, str(APP_PLIST)], check=True)
     subprocess.run(['codesign', '--force', '--deep', '--sign', '-', '--identifier', BUNDLE_ID, str(APP_BUNDLE)], check=True)
     subprocess.run(['codesign', '--verify', '--deep', '--strict', str(APP_BUNDLE)], check=True)
-    return {'build': build_ver, 'build_time': build_time}
+    return {'product_version': prod_ver, 'build': build_ver, 'build_time': build_time, 'runtime_bundle': rt_info}
 
 
 def launch_formal_app(*, start_hidden=True, wait_sec=8.0):
-    args = ['/usr/bin/open', '-n', str(APP_BUNDLE)]
+    # P0-03: Ensure ZERO duplicate old instances remain before launching single formal instance!
+    if list_running_workbench_pids():
+        gracefully_quit_running_workbench(timeout_sec=8.0)
+    args = ['/usr/bin/open', str(APP_BUNDLE)]
     if start_hidden:
         args.extend(['--args', '--start-hidden'])
     subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -244,7 +402,8 @@ def launch_formal_app(*, start_hidden=True, wait_sec=8.0):
     disk_sha = _sha256_file(APP_EXEC)
     while time.time() < deadline:
         wb = read_running_workbench_info()
-        if wb['running'] and wb['executable_sha256'] == disk_sha and wb['running_build'] == str(bv.CODE_BUILD_VERSION):
+        pids = list_running_workbench_pids()
+        if wb['running'] and wb['executable_sha256'] == disk_sha and wb['running_build'] == str(bv.CODE_BUILD_VERSION) and len(pids) == 1:
             return wb
         time.sleep(0.3)
     return read_running_workbench_info()

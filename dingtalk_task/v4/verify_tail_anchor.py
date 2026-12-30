@@ -37,9 +37,11 @@ def structured_evidence(rows):
 class TailAnchor(unittest.TestCase):
     def setUp(self):
         self.db = sqlite3.connect(':memory:')
-        self.t = sync.Timeline(':memory:')
+        import test_account_fixture as _taf
+        self.t = sync.Timeline(':memory:', account_id='11111111-1111-4111-8111-111111111111')
+        _taf.stamp_test_db(self.t.db, '11111111-1111-4111-8111-111111111111')
         self.db = self.t.db
-        self.db.execute("insert into conversations(id,title,source_key,platform,account_id) values(6,'我（测试本人）','我（测试本人）','dingtalk','default')")
+        self.db.execute("insert into conversations(id,title,source_key,platform,account_id) values(6,'我（测试本人）','我（测试本人）','dingtalk','11111111-1111-4111-8111-111111111111')")
         author = self.db.execute("select id from people where stable_id='self'").fetchone()[0]
         self.db.execute("insert into identities(room,label,person,sender_type,confidence,stable_id) values(6,'',?,'self',1,'self')", (author,))
         for pos, body in enumerate(['旧快照一', '旧快照二', '旧快照三']):
@@ -72,7 +74,7 @@ class TailAnchor(unittest.TestCase):
     def health(self, **kw):
         h = {
             'active_room_id': self.rid, 'session_verified': True, 'live_account_verified': True,
-            'account_id': 'default', 'window_bound': True, 'chat_window_count': 1,
+            'account_id': '11111111-1111-4111-8111-111111111111', 'window_bound': True, 'chat_window_count': 1,
             'window_mode_7': 'background_occluded', 'dingtalk_pid': 54190,
             'user_typing': False, 'ime_composing': False,
             'bottom_evidence_trusted': False,

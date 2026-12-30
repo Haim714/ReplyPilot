@@ -6,7 +6,9 @@ import conversation_guard as guard
 
 class NativeTurn(unittest.TestCase):
     def setUp(self):
+        import test_account_fixture as _taf
         self.db = sqlite3.connect(':memory:')
+        _taf.stamp_test_db(self.db, _taf.TEST_ACCOUNT_UUID)
         self.addCleanup(self.db.close)
         self.db.executescript('''
             CREATE TABLE ack_claims(tail,task,grant_id,outcome);
@@ -27,7 +29,7 @@ class NativeTurn(unittest.TestCase):
                 pre_max_event_id,pre_max_position,self_event_id,context_version,trigger_event_ids_json,
                 submitted_at_ts,body_hash);
         ''')
-        self.db.execute("INSERT INTO real_send_receipts VALUES(1,'task',7,9,'dingtalk','default','direct',0,'scoped_ack','',0,0,'CONFIRMED_LOCAL',1,1,2,'grant','[1]',20,?)",(guard.adapters.message_text_hash('echo'),))
+        self.db.execute("INSERT INTO real_send_receipts VALUES(1,'task',7,9,'dingtalk','11111111-1111-4111-8111-111111111111','direct',0,'scoped_ack','',0,0,'CONFIRMED_LOCAL',1,1,2,'grant','[1]',20,?)",(guard.adapters.message_text_hash('echo'),))
 
     def test_native_proof(self):
         from unittest.mock import patch

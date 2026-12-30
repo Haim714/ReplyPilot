@@ -18,7 +18,9 @@ import sync
 
 class Phase7Governance(unittest.TestCase):
     def setUp(self):
-        self.t = sync.Timeline(':memory:')
+        import test_account_fixture as _taf
+        self.t = sync.Timeline(':memory:', account_id='11111111-1111-4111-8111-111111111111')
+        _taf.stamp_test_db(self.t.db, '11111111-1111-4111-8111-111111111111')
         self.db = self.t.db
         auto_sync.ensure_tables(self.db)
         hg.ensure_tables(self.db)
@@ -45,7 +47,7 @@ class Phase7Governance(unittest.TestCase):
         ib = {'ok': True, 'independent_bottom_evidence': True, 'reason': 'ax_content_bottom_geometry',
               'jump_hint': False, 'has_content_geometry': True, 'at_bottom_geometry': True, 'room': '甲'}
         rows = [['message-1000000000001', 'self', '', '正文甲', None]]
-        self.db.execute("insert into conversations(id,title,source_key,platform,account_id) values(1,'甲','甲','dingtalk','default')")
+        self.db.execute("insert into conversations(id,title,source_key,platform,account_id) values(1,'甲','甲','dingtalk','11111111-1111-4111-8111-111111111111')")
         self.db.execute("insert into events(room,direction,body,position,source,message_key,eligible) values(1,'self','正文甲',0,'live','message-1000000000001',0)")
         good = bgs.verify_visible_chat_bottom(self.db, 1, rows, independent_bottom=ib)
         self.assertTrue(good['bottom_evidence_trusted'])
@@ -81,7 +83,7 @@ class Phase7Governance(unittest.TestCase):
             'read_state_warning_acked': True, 'auto_restore_origin': False, 'paused': False,
         })
         with db:
-            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(18,'演示应用助手','演示应用助手','dingtalk','default')")
+            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(18,'演示应用助手','演示应用助手','dingtalk','11111111-1111-4111-8111-111111111111')")
             db.execute("""insert into session_sync_tasks(id,source,room_hash,room_id,title,unread,task_state,
                 outcome_category,retry_count,awaiting_new_event,last_result)
                 values(9,'session_list','h18',18,'演示应用助手',0,'waiting_recheck','preview_only',162,1,
@@ -126,8 +128,8 @@ class Phase7Governance(unittest.TestCase):
         with db:
             db.execute("CREATE TABLE IF NOT EXISTS inbox_review(tail INTEGER, room INTEGER, handled INTEGER)")
             db.execute("CREATE TABLE IF NOT EXISTS review_handoffs(tail INTEGER, room INTEGER, state TEXT, filled_body TEXT)")
-            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(1,'重名会话','r1','dingtalk','default')")
-            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(2,'重名会话','r2','dingtalk','default')")
+            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(1,'重名会话','r1','dingtalk','11111111-1111-4111-8111-111111111111')")
+            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(2,'重名会话','r2','dingtalk','11111111-1111-4111-8111-111111111111')")
             for room, tail in ((1, 11), (2, 22)):
                 db.execute('insert into inbox_review(tail,room,handled) values(?,?,NULL)', (tail, room))
                 db.execute("insert into review_handoffs(tail,room,state,filled_body) values(?,?,'filled','完全相同的草稿正文')", (tail, room))
@@ -148,7 +150,7 @@ class Phase7Governance(unittest.TestCase):
     def test_05_06_07_governance_classification_audit_and_ledger_backfill(self):
         db = self.db
         with db:
-            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(3,'甲','甲','dingtalk','default')")
+            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(3,'甲','甲','dingtalk','11111111-1111-4111-8111-111111111111')")
             db.execute("insert into events(room,direction,body,position,source,message_key,eligible) values(3,'other','新消息',0,'live','message-3000000000001',1)")
             for i, (state, outcome, unread, awaiting, changed) in enumerate([
                 ('awaiting_open', 'platform_limited', 0, 0, '2026-12-01 10:00:00'),
@@ -213,7 +215,7 @@ class Phase7Governance(unittest.TestCase):
             self.assertTrue(rep_ok['file_written'])
             self.assertGreater(Path(rep_ok['report_path']).stat().st_size, 100)
             self.assertIsInstance(json.loads(Path(rep_ok['report_path']).read_text()), dict)
-        self.assertEqual(build_version.CODE_BUILD_VERSION, '4059')
+        self.assertTrue(int(build_version.CODE_BUILD_VERSION) >= 4059)
         self.assertIn('4061', build_version.INCREMENT_LABELS)
         popup_m = (Path(__file__).with_name('review_popup.m')).read_text()
         self.assertIn(f'XINJIAN_POPUP_BUILD "{build_version.CODE_BUILD_VERSION}"', popup_m)

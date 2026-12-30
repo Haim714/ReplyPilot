@@ -22,7 +22,8 @@ The check builds the workbench and review helper, runs a synthetic example and s
 
 Sources live in `dingtalk_task/v4/`. Local packaging requires setting `__V4_DIRECTORY__` and `__PYTHON_EXECUTABLE__` in a private copy of the reader template under `packaging/`. Do not commit machine-specific settings. Use absolute paths and configure the same values for each process, including any login service.
 
-- `XINJIAN_DB_ROOT`: storage directory, by default `~/Library/Application Support/ReplyPilot/History`.
+- `XINJIAN_DATA_ROOT`: registry and per-account data root in 4.1 (4085), default `~/Library/Application Support/ReplyPilot`. Create it first and use the same absolute path for the app and listener.
+- `XINJIAN_DB_ROOT`: legacy history directory, by default `~/Library/Application Support/ReplyPilot/History`. A legacy profile does not replace account verification.
 - `XINJIAN_PROFILE`: account-specific database profile.
 - `XINJIAN_V4_DIR`: script directory for the workbench.
 - `REPLYPILOT_PYTHON` and `REPLYPILOT_APP`: interpreter and deployment bundle paths.

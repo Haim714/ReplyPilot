@@ -184,9 +184,11 @@ def _visible(db,h,room,person,ids,title):
             or w.get('dingtalk_pid')!=h['dingtalk_pid'] or w.get('number')!=h['window_number']
             or w.get('window_mode_7') not in (*sr.BG_MODES,'foreground_visible')
             or w.get('user_typing',True) or w.get('ime_composing',True)):return False
+    import account_guard as _ag
+    _acct = _ag.resolve_db_account_id(db)
     account=bg.resolve_real_account_evidence(db,observed_self_label=meta.get('self_label'),observed_dingtalk_pid=h['dingtalk_pid'])
     bottom=bg.verify_visible_chat_bottom(db,room,rows,scroll_cursor=meta.get('scroll_cursor'))
-    return bool(account.get('live_account_verified') and account.get('account_id')=='default'
+    return bool(account.get('live_account_verified') and account.get('account_id')==_acct
                 and bottom.get('bottom_evidence_trusted') and bottom.get('matched_by_key')
                 and bottom.get('visible_tail_event_id')==ids[-1] and sr._matches_history(db,room,title,rows,ids))
 
@@ -215,7 +217,8 @@ def _candidate(db,h,room,tail):
         pol = sr.executor.get_real_send_policy(db)
         if pol['real_send_emergency_stop']:
             return None
-        c_row = db.execute("SELECT title FROM conversations WHERE id=? AND kind='group' AND platform='dingtalk' AND account_id='default'", (room,)).fetchone()
+        import account_guard as _ag
+        c_row = db.execute("SELECT title FROM conversations WHERE id=? AND kind='group' AND platform='dingtalk' AND account_id=?", (room, _ag.resolve_db_account_id(db))).fetchone()
         if not c_row or not c_row[0]:
             return None
         title = str(c_row[0])
@@ -432,7 +435,8 @@ def tick(db,h,*,suppress_notice=False):
         (room,),
     ).fetchone()
     room_latest_id = int(room_tail_row[0]) if room_tail_row else h.get('latest_db_event_id')
-    if (tail!=room_latest_id or h.get('account_id')!='default' or h.get('chat_window_count')!=1
+    import account_guard as _ag
+    if (tail!=room_latest_id or h.get('account_id')!=_ag.resolve_db_account_id(db) or h.get('chat_window_count')!=1
             or h.get('in_history_browse_mode') or h.get('auto_sync_paused') or h.get('user_typing',True)
             or h.get('ime_composing',True) or h.get('window_mode_7') not in (*sr.BG_MODES,'foreground_visible')):return 'waiting_window'
     _ensure_handoff_table(db)

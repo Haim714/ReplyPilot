@@ -2,22 +2,11 @@
 // Single source of truth: delegates all DB reads/mutations to v4/contacts.py (SQLite transactional + history_version bump).
 
 static NSString *contactsDBPath(void){
- NSString *env=NSProcessInfo.processInfo.environment[@"XINJIAN_CONTACTS_DB"];
- if(env.length)return env;
- return rpDatabasePath();
-
+ return resolveWorkbenchDBPath();
 }
 
 static NSString *contactsScriptPath(void){
- NSString *env=NSProcessInfo.processInfo.environment[@"XINJIAN_V4_DIR"];
- if(env.length){
-  NSString *p=[env stringByAppendingPathComponent:@"contacts.py"];
-  if([NSFileManager.defaultManager isReadableFileAtPath:p])return p;
- }
- NSString *fixed=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ReplyPilot/v4/contacts.py"];
- if([NSFileManager.defaultManager isReadableFileAtPath:fixed])return fixed;
- NSString *sib=[[NSBundle.mainBundle.bundlePath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"contacts.py"];
- return sib;
+ return xjRuntimePath(@"contacts.py");
 }
 
 static NSString *contactsPythonPath(void){
@@ -28,11 +17,13 @@ static NSString *contactsPythonPath(void){
 }
 
 static NSDictionary *runContactsCLI(NSArray<NSString*> *subArgs){
+ NSString *dbp=contactsDBPath();
+ if(!dbp.length)return @{@"ok":@NO,@"error":@"未选择活动账号，请先在「账号管理中心」选择或核实账号"};
  NSString *script=contactsScriptPath();
  if(![NSFileManager.defaultManager isReadableFileAtPath:script])return @{@"ok":@NO,@"error":[@"找不到 contacts.py: " stringByAppendingString:script]};
  NSTask *task=[NSTask new];
  task.executableURL=[NSURL fileURLWithPath:contactsPythonPath()];
- NSMutableArray *args=[NSMutableArray arrayWithObjects:@"-B",script,@"--db",contactsDBPath(),nil];
+ NSMutableArray *args=[NSMutableArray arrayWithObjects:@"-B",script,@"--db",dbp,nil];
  [args addObjectsFromArray:subArgs];
  task.arguments=args;
  NSPipe *outPipe=[NSPipe pipe],*errPipe=[NSPipe pipe];
@@ -59,9 +50,14 @@ static NSDictionary *runContactsCLI(NSArray<NSString*> *subArgs){
  return @{@"ok":@NO,@"error":trim(es)};
 }
 
+static NSString *xjContactsStr(id v){
+ return [v isKindOfClass:NSString.class]?(NSString*)v:@"";
+}
+
 static NSString *statusLabelCN(NSString *st){
+ NSString *s=xjContactsStr(st);
  NSDictionary *m=@{@"self":@"本人",@"bot":@"机器人",@"confirmed":@"已确认",@"system_linked":@"系统关联",@"suspected":@"疑似",@"unverified":@"待确认",@"merged":@"已归档"};
- return m[st?:@""]?:(st?:@"待确认");
+ return m[s]?:(s.length?s:@"待确认");
 }
 
 @interface ContactsPanelController:NSObject<NSTableViewDataSource,NSTableViewDelegate,NSSearchFieldDelegate>
@@ -351,50 +347,54 @@ static NSString *statusLabelCN(NSString *st){
 
 -(void)applyDetailDict:(NSDictionary*)detailDict{
  currentDetail=detailDict;
- NSString *disp=currentDetail[@"display_name"]?:@"";
- NSString *rem=currentDetail[@"remark_name"]?:@"";
+ NSString *disp=xjContactsStr(currentDetail[@"display_name"]);
+ NSString *rem=xjContactsStr(currentDetail[@"remark_name"]);
  detailHeader.stringValue=rem.length?[NSString stringWithFormat:@"%@（原名：%@）",rem,disp]:disp;
  NSArray *former=[currentDetail[@"former_names"] isKindOfClass:NSArray.class]?currentDetail[@"former_names"]:@[];
- NSString *av=currentDetail[@"avatar_hash"]?:@"";
- NSString *suid=currentDetail[@"stable_user_id"]?:@"";
+ NSString *av=xjContactsStr(currentDetail[@"avatar_hash"]);
+ NSString *suid=xjContactsStr(currentDetail[@"stable_user_id"]);
  detailMeta.stringValue=[NSString stringWithFormat:@"编号 #%@ · 平台 %@/%@ · 状态 %@（置信度 %@） · 头像指纹 %@ · 稳定ID %@%@",
-  currentDetail[@"person_id"],currentDetail[@"platform"],currentDetail[@"account_id"],
-  statusLabelCN(currentDetail[@"identity_status"]),currentDetail[@"confidence"],
+  currentDetail[@"person_id"]?:@"-",xjContactsStr(currentDetail[@"platform"]),xjContactsStr(currentDetail[@"account_id"]),
+  statusLabelCN(currentDetail[@"identity_status"]),currentDetail[@"confidence"]?:@0,
   av.length?av:@"无可靠头像",suid.length?suid:@"未暴露",
   former.count?[@" · 曾用名：" stringByAppendingString:[former componentsJoinedByString:@"、"]]:@""];
 
  fRemark.stringValue=rem;
- fOrg.stringValue=currentDetail[@"organization"]?:@"";
- fDept.stringValue=currentDetail[@"department"]?:@"";
- fTitle.stringValue=currentDetail[@"job_title"]?:@"";
- fRelation.stringValue=currentDetail[@"relation_type"]?:@"未确认联系人";
- fStarred.state=[currentDetail[@"is_starred"] boolValue]?NSControlStateValueOn:NSControlStateValueOff;
+ fOrg.stringValue=xjContactsStr(currentDetail[@"organization"]);
+ fDept.stringValue=xjContactsStr(currentDetail[@"department"]);
+ fTitle.stringValue=xjContactsStr(currentDetail[@"job_title"]);
+ NSString *relStr=xjContactsStr(currentDetail[@"relation_type"]);
+ fRelation.stringValue=relStr.length?relStr:@"未确认联系人";
+ fStarred.state=[currentDetail[@"is_starred"] respondsToSelector:@selector(boolValue)]&&[currentDetail[@"is_starred"] boolValue]?NSControlStateValueOn:NSControlStateValueOff;
  NSArray *tags=[currentDetail[@"tags"] isKindOfClass:NSArray.class]?currentDetail[@"tags"]:@[];
  fTags.stringValue=[tags componentsJoinedByString:@", "];
- fNotes.string=currentDetail[@"notes"]?:@"";
+ fNotes.string=xjContactsStr(currentDetail[@"notes"]);
 
  NSMutableString *sum=[NSMutableString string];
  NSArray *rooms=[currentDetail[@"rooms"] isKindOfClass:NSArray.class]?currentDetail[@"rooms"]:@[];
  NSArray *groups=[currentDetail[@"shared_groups"] isKindOfClass:NSArray.class]?currentDetail[@"shared_groups"]:@[];
  [sum appendFormat:@"有效历史消息：%@ 条 · 涉及会话：%lu 个 · 共同群聊：%lu 个\n",
-  currentDetail[@"total_messages"],(unsigned long)rooms.count,(unsigned long)groups.count];
+  currentDetail[@"total_messages"]?:@0,(unsigned long)rooms.count,(unsigned long)groups.count];
  if(rooms.count){
   NSMutableArray *rp=[NSMutableArray array];
-  for(NSDictionary *r in rooms)[rp addObject:[NSString stringWithFormat:@"%@(%@,%@条)",r[@"room_title"],r[@"room_kind"],r[@"message_count"]]];
+  for(NSDictionary *r in rooms)[rp addObject:[NSString stringWithFormat:@"%@(%@,%@条)",xjContactsStr(r[@"room_title"]),xjContactsStr(r[@"room_kind"]),r[@"message_count"]?:@0]];
   [sum appendFormat:@"所属会话：%@\n",[rp componentsJoinedByString:@"、"]];
  }
  if(groups.count){
   NSMutableArray *gp=[NSMutableArray array];
-  for(NSDictionary *g in groups)[gp addObject:g[@"room_title"]?:@""];
+  for(NSDictionary *g in groups)[gp addObject:xjContactsStr(g[@"room_title"])];
   [sum appendFormat:@"共同群聊：%@\n",[gp componentsJoinedByString:@"、"]];
  }
+ NSString *fsStr=xjContactsStr(currentDetail[@"first_seen"]);
+ NSString *lsStr=xjContactsStr(currentDetail[@"last_seen"]);
+ NSString *fmtStr=xjContactsStr(currentDetail[@"first_message_time"]);
+ NSString *lmtStr=xjContactsStr(currentDetail[@"last_message_time"]);
  [sum appendFormat:@"资料来源：组织=%@ · 关系=%@ · 首次采集=%@ · 最近采集=%@\n",
-  currentDetail[@"organization_source"],currentDetail[@"relation_source"],
-  [currentDetail[@"first_seen"] length]?currentDetail[@"first_seen"]:@"-",
-  [currentDetail[@"last_seen"] length]?currentDetail[@"last_seen"]:@"-"];
+  xjContactsStr(currentDetail[@"organization_source"]),xjContactsStr(currentDetail[@"relation_source"]),
+  fsStr.length?fsStr:@"-",lsStr.length?lsStr:@"-"];
  [sum appendFormat:@"可信消息时间：%@ ~ %@",
-  [currentDetail[@"first_message_time"] length]?currentDetail[@"first_message_time"]:@"未捕获明确发送时间",
-  [currentDetail[@"last_message_time"] length]?currentDetail[@"last_message_time"]:@"未捕获明确发送时间"];
+  fmtStr.length?fmtStr:@"未捕获明确发送时间",
+  lmtStr.length?lmtStr:@"未捕获明确发送时间"];
  summaryText.stringValue=sum;
 
  identities=[currentDetail[@"identities"] isKindOfClass:NSArray.class]?currentDetail[@"identities"]:@[];
@@ -403,9 +403,10 @@ static NSString *statusLabelCN(NSString *st){
  NSMutableString *ms=[NSMutableString string];
  NSArray *msgs=[currentDetail[@"messages"] isKindOfClass:NSArray.class]?currentDetail[@"messages"]:@[];
  for(NSDictionary *m in msgs){
-  NSString *rk=[m[@"room_kind"] isEqual:@"group"]?@"群聊":([m[@"room_kind"] isEqual:@"direct"]?@"私聊":@"会话");
-  NSString *tm=[m[@"sent_at"] length]?[NSString stringWithFormat:@" · %@",m[@"sent_at"]]:@"";
-  [ms appendFormat:@"[%@ · %@]%@  %@\n",m[@"room_title"],rk,tm,m[@"body"]];
+  NSString *rk=[xjContactsStr(m[@"room_kind"]) isEqual:@"group"]?@"群聊":([xjContactsStr(m[@"room_kind"]) isEqual:@"direct"]?@"私聊":@"会话");
+  NSString *tmStr=xjContactsStr(m[@"sent_at"]);
+  NSString *tm=tmStr.length?[NSString stringWithFormat:@" · %@",tmStr]:@"";
+  [ms appendFormat:@"[%@ · %@]%@  %@\n",xjContactsStr(m[@"room_title"]),rk,tm,xjContactsStr(m[@"body"])];
  }
  msgSamplesView.string=ms.length?ms:@"暂无有效历史消息样例。";
 }
@@ -701,7 +702,8 @@ static NSString *statusLabelCN(NSString *st){
   NSView *v=[[NSView alloc]initWithFrame:NSMakeRect(0,0,616,44)];
   NSString *l1=[NSString stringWithFormat:@"身份 #%@ · 会话「%@」(%@) · 标签：%@ · 消息 %@ 条",d[@"identity_id"],d[@"room_title"],d[@"room_kind"],d[@"label"],d[@"message_count"]];
   NSTextField *a=[NSTextField labelWithString:l1];a.frame=NSMakeRect(6,22,604,18);a.font=[NSFont boldSystemFontOfSize:12];a.lineBreakMode=NSLineBreakByTruncatingTail;[v addSubview:a];
-  NSString *revNote=[d[@"review_note"] length]?[NSString stringWithFormat:@" · %@",d[@"review_note"]]:@"";
+  NSString *revNoteStr=xjContactsStr(d[@"review_note"]);
+  NSString *revNote=revNoteStr.length?[NSString stringWithFormat:@" · %@",revNoteStr]:@"";
   NSString *l2=[NSString stringWithFormat:@"关联级别：%@ (%@) · 依据：%@%@",d[@"link_level"],d[@"link_source"],d[@"evidence"],revNote];
   NSTextField *b=[NSTextField labelWithString:l2];b.frame=NSMakeRect(6,4,604,16);b.font=[NSFont systemFontOfSize:11];b.textColor=[NSColor secondaryLabelColor];b.lineBreakMode=NSLineBreakByTruncatingTail;[v addSubview:b];
   return v;
@@ -754,20 +756,26 @@ static NSString *statusLabelCN(NSString *st){
 }
 
 -(BOOL)runUnassignedRecoveryUITest{
- [self reloadAll];
- [tabs selectTabViewItem:unassignedTab];
- NSInteger beforeCount=[self numberOfRowsInTableView:unassignedTable];
- if(beforeCount<=0){
-  printf("unassigned_ui_test before=0 ok=0\n");fflush(stdout);return NO;
+ @try{
+  [self reloadAll];
+  [tabs selectTabViewItem:unassignedTab];
+  NSInteger beforeCount=[self numberOfRowsInTableView:unassignedTable];
+  if(beforeCount<=0){
+   printf("unassigned_ui_test before=0 ok=0\n");fflush(stdout);return NO;
+  }
+  [unassignedTable selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+  NSString *action=NSProcessInfo.processInfo.environment[@"XINJIAN_UNASSIGNED_TEST_ACTION"]?:@"restore";
+  if([action isEqual:@"undo"])[self undoUnassignedOp:nil];
+  else [self restoreUnassignedAuto:nil];
+  NSInteger afterCount=[self numberOfRowsInTableView:unassignedTable];
+  BOOL ok=(beforeCount>=1)&&(afterCount==beforeCount-1);
+  printf("unassigned_ui_test action=%s before=%ld after=%ld contacts=%lu ok=%d\n",action.UTF8String,(long)beforeCount,(long)afterCount,(unsigned long)contacts.count,ok);
+  fflush(stdout);
+  return ok;
+ }@catch(NSException *ex){
+  fprintf(stderr,"UNASSIGNED_UI_EXC: %s: %s\n%s\n",ex.name.UTF8String,ex.reason.UTF8String,ex.callStackSymbols.description.UTF8String);
+  fflush(stderr);
+  return NO;
  }
- [unassignedTable selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
- NSString *action=NSProcessInfo.processInfo.environment[@"XINJIAN_UNASSIGNED_TEST_ACTION"]?:@"restore";
- if([action isEqual:@"undo"])[self undoUnassignedOp:nil];
- else [self restoreUnassignedAuto:nil];
- NSInteger afterCount=[self numberOfRowsInTableView:unassignedTable];
- BOOL ok=(beforeCount>=1)&&(afterCount==beforeCount-1);
- printf("unassigned_ui_test action=%s before=%ld after=%ld contacts=%lu ok=%d\n",action.UTF8String,(long)beforeCount,(long)afterCount,(unsigned long)contacts.count,ok);
- fflush(stdout);
- return ok;
 }
 @end

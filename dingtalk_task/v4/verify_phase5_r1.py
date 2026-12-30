@@ -53,14 +53,22 @@ def record(cid, title, ok, detail=''):
     print(f"[{'PASS' if ok else 'FAIL'}] {cid} [{title}]: {detail}")
 
 
-def _make_db(td, name, *, enable_manual=True, auth_rooms=(1,)):
+def _make_db(td, name, *, enable_manual=True, auth_rooms=(1,), account_uuid=None, storage_uuid=None):
+    import test_account_fixture as taf
     p = Path(td) / name
-    tl = S.Timeline(str(p))
+    if p.exists():
+        p.unlink()
+    for suf in ('-wal', '-shm'):
+        sp = Path(str(p) + suf)
+        if sp.exists():
+            sp.unlink()
+    tl = S.Timeline(str(p), account_id=(account_uuid or taf.TEST_ACCOUNT_UUID))
     db = tl.db
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA busy_timeout=10000")
     db.execute("PRAGMA foreign_keys=ON")
-    CT.install(db)
+    acct = taf.stamp_test_db(db, account_uuid=account_uuid, storage_uuid=storage_uuid)
+    CT.install(db, account_id=acct)
     RI.install(db)
     AI.install_ai_tables(db)
     AA.install_phase4_r1_tables(db)
@@ -71,13 +79,14 @@ def _make_db(td, name, *, enable_manual=True, auth_rooms=(1,)):
     if db.in_transaction:
         db.commit()
     with db:
-        db.execute("INSERT INTO conversations(id, source_key, title, kind, platform, account_id, identity_status) VALUES (1, 'dm_p5_1', '测试联系人甲', 'direct', 'dingtalk', 'default', 'confirmed')")
-        db.execute("INSERT INTO conversations(id, source_key, title, kind, platform, account_id, identity_status) VALUES (2, 'dm_p5_2', '测试联系人乙', 'direct', 'dingtalk', 'default', 'confirmed')")
-        db.execute("INSERT OR REPLACE INTO people(id, name, display_name, identity_status) VALUES (1, '我', '我', 'confirmed'), (2, '测试联系人甲', '测试联系人甲', 'confirmed'), (3, '测试联系人乙', '测试联系人乙', 'confirmed')")
+        db.execute("INSERT INTO conversations(id, source_key, title, kind, platform, account_id, identity_status) VALUES (1, 'dm_p5_1', '测试联系人甲', 'direct', 'dingtalk', ?, 'confirmed')", (acct,))
+        db.execute("INSERT INTO conversations(id, source_key, title, kind, platform, account_id, identity_status) VALUES (2, 'dm_p5_2', '测试联系人乙', 'direct', 'dingtalk', ?, 'confirmed')", (acct,))
+        db.execute("INSERT OR REPLACE INTO people(id, name, display_name, identity_status, account_id) VALUES (1, '我', '我', 'confirmed', ?), (2, '测试联系人甲', '测试联系人甲', 'confirmed', ?), (3, '测试联系人乙', '测试联系人乙', 'confirmed', ?)", (acct, acct, acct))
         db.execute("INSERT INTO identities(id, room, label, sender_type, person) VALUES (10, 1, '我', 'self', 1), (11, 1, '测试联系人甲', 'human', 2), (20, 2, '我', 'self', 1), (21, 2, '测试联系人乙', 'human', 3)")
         db.execute("INSERT INTO identity_links(identity_id, person_id, level, link_source, confidence, evidence) VALUES (10, 1, 'A_manual', 'system', 1.0, '{}'), (11, 2, 'A_manual', 'manual', 1.0, '{}'), (20, 1, 'A_manual', 'system', 1.0, '{}'), (21, 3, 'A_manual', 'manual', 1.0, '{}')")
+    taf.stamp_test_db(db, acct)
     if enable_manual or auth_rooms:
-        RSE.save_real_send_policy(db, {'real_manual_send_enabled': bool(enable_manual), 'real_send_authorized_rooms': list(auth_rooms)})
+        RSE.save_real_send_policy(db, {'real_manual_send_enabled': bool(enable_manual), 'real_send_authorized_rooms': list(auth_rooms), 'real_send_emergency_stop': False})
     return db, p
 
 

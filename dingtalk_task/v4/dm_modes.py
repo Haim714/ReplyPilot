@@ -116,9 +116,11 @@ def remember_source(db,room,origin):
 
 
 def verified(db,room,person,author):
+    import account_guard as _ag
+    acct = _ag.resolve_db_account_id(db)
     return (not dm_rename.pending(db,room,person,author) and sr.executor._check_homonymous_ambiguity(db,room,person)['ok']
-            and db.execute('''SELECT count(*) FROM conversations WHERE platform='dingtalk' AND account_id='default'
-                AND title=(SELECT title FROM conversations WHERE id=?)''',(room,)).fetchone()[0]==1)
+            and db.execute('''SELECT count(*) FROM conversations WHERE platform='dingtalk' AND account_id=?
+                AND title=(SELECT title FROM conversations WHERE id=?)''',(acct,room)).fetchone()[0]==1)
 
 
 def _fmt_ts(ts):
@@ -262,10 +264,13 @@ def compute_runtime_overview(db, h=None):
     paused_auto_count = 0
     auth_error_contacts = 0
 
+    import account_guard as _ag
+    _acct_m = _ag.resolve_db_account_id(db)
     for person, name in db.execute(
         """SELECT p.id, coalesce(cp.remark_name, p.display_name, p.name, '未命名')
            FROM people p LEFT JOIN contact_profiles cp ON cp.person_id=p.id
-           WHERE p.id!=1 AND p.platform='dingtalk' AND p.account_id='default' ORDER BY p.id"""
+           WHERE p.id!=1 AND p.platform='dingtalk' AND p.account_id=? ORDER BY p.id""",
+        (_acct_m,),
     ).fetchall():
         cp = rp.get_contact_execution_policy(db, person)
         prooms = peers.get(person, [])
@@ -695,9 +700,11 @@ def plan(db,q):
                  or type(edit.get('person'))!=int or edit['person']<=1):raise ValueError('请核对联系人设置')
     peers={}
     for room,p,a,t in dm.contacts(db):peers.setdefault(p,[]).append((room,a,t))
+    import account_guard as _ag
+    _acct_p = _ag.resolve_db_account_id(db)
     seen=False
     for p,name in db.execute('''SELECT p.id,coalesce(cp.remark_name,p.display_name,p.name,'未命名') FROM people p
-          LEFT JOIN contact_profiles cp ON cp.person_id=p.id WHERE p.id!=1 AND p.platform='dingtalk' AND p.account_id='default' ORDER BY p.id'''):
+          LEFT JOIN contact_profiles cp ON cp.person_id=p.id WHERE p.id!=1 AND p.platform='dingtalk' AND p.account_id=? ORDER BY p.id''', (_acct_p,)):
         if target_set is not None and p not in target_set:
             continue
         cp=rp.get_contact_execution_policy(db,p);selected=bool(edit and edit['person']==p)
@@ -1240,10 +1247,13 @@ def batch_classify_plan(db, target_role='普通联系人', modes_override=None):
     for room, p, a, t in dm.contacts(db):
         peers.setdefault(p, []).append((room, a, t))
     items = []
+    import account_guard as _ag
+    _acct_b = _ag.resolve_db_account_id(db)
     for p, name in db.execute(
         """SELECT p.id, coalesce(cp.remark_name, p.display_name, p.name, '未命名')
            FROM people p LEFT JOIN contact_profiles cp ON cp.person_id=p.id
-           WHERE p.id!=1 AND p.platform='dingtalk' AND p.account_id='default' ORDER BY p.id"""
+           WHERE p.id!=1 AND p.platform='dingtalk' AND p.account_id=? ORDER BY p.id""",
+        (_acct_b,),
     ).fetchall():
         cp = rp.get_contact_execution_policy(db, p)
         if cp['explicit']:

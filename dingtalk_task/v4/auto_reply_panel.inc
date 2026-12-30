@@ -4,11 +4,7 @@
 // Calls v4/reply_execution.py (SIMULATION-ONLY, ZERO real sends, ZERO real DingTalk input writes).
 
 static NSString *backgroundOpsScriptPath(void){
- NSString *env=NSProcessInfo.processInfo.environment[@"XINJIAN_V4_DIR"];
- if(env.length)return [env stringByAppendingPathComponent:@"background_ops.py"];
- NSString *fixed=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ReplyPilot/v4/background_ops.py"];
- if([NSFileManager.defaultManager isReadableFileAtPath:fixed])return fixed;
- return [[NSBundle.mainBundle.bundlePath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"background_ops.py"];
+ return xjRuntimePath(@"background_ops.py");
 }
 
 static NSDictionary *runBackgroundOpsCLI(NSArray<NSString*> *subArgs){
@@ -50,11 +46,7 @@ static NSDictionary *runBackgroundOpsCLI(NSArray<NSString*> *subArgs){
 }
 
 static NSString *realSendScriptPath(void){
- NSString *env=NSProcessInfo.processInfo.environment[@"XINJIAN_V4_DIR"];
- if(env.length)return [env stringByAppendingPathComponent:@"real_send_executor.py"];
- NSString *fixed=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ReplyPilot/v4/real_send_executor.py"];
- if([NSFileManager.defaultManager isReadableFileAtPath:fixed])return fixed;
- return [[NSBundle.mainBundle.bundlePath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"real_send_executor.py"];
+ return xjRuntimePath(@"real_send_executor.py");
 }
 
 static NSDictionary *runRealSendCLI(NSArray<NSString*> *subArgs){
@@ -97,11 +89,7 @@ static NSDictionary *runRealSendCLI(NSArray<NSString*> *subArgs){
 }
 
 static NSString *replyExecutionScriptPath(void){
- NSString *env=NSProcessInfo.processInfo.environment[@"XINJIAN_V4_DIR"];
- if(env.length)return [env stringByAppendingPathComponent:@"reply_execution.py"];
- NSString *fixed=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ReplyPilot/v4/reply_execution.py"];
- if([NSFileManager.defaultManager isReadableFileAtPath:fixed])return fixed;
- return [[NSBundle.mainBundle.bundlePath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"reply_execution.py"];
+ return xjRuntimePath(@"reply_execution.py");
 }
 
 static NSDictionary *runReplyExecutionCLI(NSArray<NSString*> *subArgs){

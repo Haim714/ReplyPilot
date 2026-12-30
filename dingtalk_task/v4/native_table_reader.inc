@@ -19,6 +19,14 @@ static NSString *ntSelected(id list){
 static BOOL ntVisible(CGRect b,CGRect view){
  return b.size.width>0&&b.size.height>0&&CGRectContainsRect(CGRectInset(view,-2,-2),b);
 }
+// 4075 P1-2: A long multi-paragraph message bubble can be taller than the remaining viewport
+// so its top edge scrolls above `view.origin.y` while its bottom sits cleanly inside `view`.
+// Its Cocoa AXValue still holds the FULL message text; never admit bottom-clipped bubbles.
+static BOOL ntTallBubbleVisible(CGRect b,CGRect view){
+ if(b.size.width<=0||b.size.height<120)return NO;
+ if(CGRectGetMinX(b)<CGRectGetMinX(view)-2||CGRectGetMaxX(b)>CGRectGetMaxX(view)+2)return NO;
+ return CGRectGetMinY(b)<CGRectGetMinY(view)&&CGRectGetMaxY(b)>=CGRectGetMinY(view)+18&&CGRectGetMaxY(b)<=CGRectGetMaxY(view)+2;
+}
 // The first complete text can sit below an avatar clipped by the top edge.
 // Only use that image as directional evidence; never relax text visibility.
 static BOOL ntAvatarVisible(CGRect b,CGRect view){
@@ -26,6 +34,11 @@ static BOOL ntAvatarVisible(CGRect b,CGRect view){
  if(CGRectGetMinX(b)<CGRectGetMinX(view)||CGRectGetMaxX(b)>CGRectGetMaxX(view))return NO;
  CGFloat clipped=MAX(0,CGRectGetMinY(view)-CGRectGetMinY(b));
  return clipped<=MIN(24,b.size.height*.6)&&CGRectGetMaxY(b)<=CGRectGetMaxY(view)+2;
+}
+static BOOL ntAvatarForTallBubble(CGRect b,CGRect view){
+ if(b.size.width<24||b.size.width>54||fabs(b.size.width-b.size.height)>=2)return NO;
+ if(CGRectGetMinX(b)<CGRectGetMinX(view)||CGRectGetMaxX(b)>CGRectGetMaxX(view))return NO;
+ return CGRectGetMaxY(b)<=CGRectGetMaxY(view)+2&&CGRectGetMinY(b)>=CGRectGetMinY(view)-2400;
 }
 static NSDictionary *ntPage(id win){
  NSMutableArray *areas=[NSMutableArray array],*lists=[NSMutableArray array],*titles=[NSMutableArray array];int budget=6000;
@@ -46,13 +59,17 @@ static NSDictionary *ntPage(id win){
   for(id c in children(a))if([roleOf(c) isEqual:@"AXTextArea"]){if(editor)return nil;editor=c;}}
  if(!editor)return nil;
  NSArray *items=children(table);if(!items.count||items.count>20000)return nil;
- NSMutableArray *avatars=[NSMutableArray array],*texts=[NSMutableArray array],*senderBtns=[NSMutableArray array],*rows=[NSMutableArray array];
+ NSMutableArray *avatars=[NSMutableArray array],*tallAvatars=[NSMutableArray array],*texts=[NSMutableArray array],*senderBtns=[NSMutableArray array],*rows=[NSMutableArray array];
  for(id c in items){NSString *role=roleOf(c);CGRect b=ntBox(c);
-  if([role isEqual:@"AXImage"]&&ntAvatarVisible(b,frame)){
+  if([role isEqual:@"AXImage"]&&ntAvatarForTallBubble(b,frame)){
    CGFloat left=b.origin.x-frame.origin.x,right=CGRectGetMaxX(frame)-CGRectGetMaxX(b);
-   if(MIN(left,right)>=0&&MIN(left,right)<28)[avatars addObject:@{ @"box":[NSValue valueWithRect:b],@"own":@(right<left)}];
-  }else if(!ntVisible(b,frame))continue;
-  else if([role isEqual:@"AXTextArea"]){[texts addObject:c];}
+   if(MIN(left,right)>=0&&MIN(left,right)<28){
+    NSDictionary *avItem=@{ @"box":[NSValue valueWithRect:b],@"own":@(right<left)};
+    [tallAvatars addObject:avItem];
+    if(ntAvatarVisible(b,frame))[avatars addObject:avItem];
+   }
+  }else if([role isEqual:@"AXTextArea"]&&(ntVisible(b,frame)||ntTallBubbleVisible(b,frame))){[texts addObject:c];}
+  else if(!ntVisible(b,frame))continue;
   else if([role isEqual:@"AXButton"]&&b.size.width>=12&&b.size.height>=12&&b.size.height<=28&&b.origin.x<frame.origin.x+frame.size.width*.55){
    NSString *sname=ntText(c,kAXTitleAttribute);
    if(sname.length>=1&&sname.length<=48)[senderBtns addObject:@{@"box":[NSValue valueWithRect:b],@"name":sname}];
@@ -63,22 +80,24 @@ static NSDictionary *ntPage(id win){
  for(id t in texts){CGRect b=ntBox(t);NSString *body=ntText(t,kAXValueAttribute);if(!body.length)continue;
   NSNumber *side=nil;
   CGRect matchedAv=CGRectZero;
-  for(NSDictionary *a in avatars){CGRect ab=[a[@"box"] rectValue];BOOL own=[a[@"own"] boolValue];
+  BOOL isTall=ntTallBubbleVisible(b,frame);
+  NSArray *avPool=isTall?tallAvatars:avatars;
+  for(NSDictionary *a in avPool){CGRect ab=[a[@"box"] rectValue];BOOL own=[a[@"own"] boolValue];
    CGFloat gap=own?ab.origin.x-CGRectGetMaxX(b):b.origin.x-CGRectGetMaxX(ab);
    CGFloat dy=b.origin.y-ab.origin.y;
    if(dy< -5||dy>62||gap<6||gap>54)continue;
    if(side&&side.boolValue!=own)return nil;side=a[@"own"];matchedAv=ab;
   }
   if(!side){
-   // Quote-reply / multi-line header bubble: reply text can sit 63..220px below its own avatar.
+   // Quote-reply / multi-line header bubble: reply text can sit 63..260px below its own avatar.
    // Only bind when NO other message's avatar sits vertically between that avatar and this text!
    CGFloat bestDy=9999;
-   for(NSDictionary *a in avatars){CGRect ab=[a[@"box"] rectValue];BOOL own=[a[@"own"] boolValue];
+   for(NSDictionary *a in avPool){CGRect ab=[a[@"box"] rectValue];BOOL own=[a[@"own"] boolValue];
     CGFloat gap=own?ab.origin.x-CGRectGetMaxX(b):b.origin.x-CGRectGetMaxX(ab);
     CGFloat dy=b.origin.y-ab.origin.y;
-    if(dy<=62||dy>220||gap<6||gap>54)continue;
+    if(dy<=62||dy>260||gap<6||gap>54)continue;
     BOOL blocked=NO;
-    for(NSDictionary *other in avatars){
+    for(NSDictionary *other in avPool){
      CGRect ob=[other[@"box"] rectValue];
      if(ob.origin.y>ab.origin.y+12&&ob.origin.y<=b.origin.y+5){blocked=YES;break;}
     }
@@ -122,13 +141,49 @@ static NSDictionary *ntPage(id win){
  BOOL bottom=geometry&&hasCursor&&[fraction doubleValue]>=0.9999;
  return @{@"editor":editor,@"nativeBottom":@(bottom),@"nativeCursor":hasCursor?fraction:NSNull.null,@"web":viewport,@"room":room,@"rows":rows,@"nativeTable":@YES,@"readOnly":@YES};
 }
-static NSDictionary *ntObserve(void){
- NSArray *apps=[NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.alibaba.DingTalkMac"];if(apps.count!=1)return nil;
+/* 4074 P0-01: a non-minimized auxiliary window (file preview, settings, dock panel)
+   must never disable chat reading. Iterate EVERY window and keep only windows that
+   actually expose the full chat feature set (message table + session list + header +
+   composer) via ntPage(). Auxiliary windows simply fail ntPage() and are ignored. */
+static NSString *ntObserveReason=nil;
+static NSDictionary *ntObserve(NSString *wantRoom){
+ ntObserveReason=nil;
+ NSArray *apps=[NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.alibaba.DingTalkMac"];
+ if(apps.count!=1){ntObserveReason=@"app_not_running";return nil;}
  AXUIElementRef app=AXUIElementCreateApplication([apps.firstObject processIdentifier]);AXUIElementSetMessagingTimeout(app,.6);
- NSArray *wins=attr(app,kAXWindowsAttribute);CFRelease(app);id candidate=nil;
- for(id w in wins){if([ntAttr(w,kAXMinimizedAttribute) boolValue])continue;if(candidate)return nil;candidate=w;}
- if(!candidate)return nil;
- NSDictionary *res=ntPage(candidate);
- if(!res){[NSThread sleepForTimeInterval:0.08];res=ntPage(candidate);}
- return res;
+ NSArray *wins=attr(app,kAXWindowsAttribute);
+ id axMain=attr(app,kAXMainWindowAttribute),axFocused=attr(app,kAXFocusedWindowAttribute);
+ NSInteger vis=0,minimized=0;
+ NSMutableArray *chats=[NSMutableArray array];
+ if([wins isKindOfClass:NSArray.class])for(id w in wins){
+  if([ntAttr(w,kAXMinimizedAttribute) boolValue]){minimized++;continue;}
+  vis++;
+  NSDictionary *res=ntPage(w);
+  if(!res){[NSThread sleepForTimeInterval:0.04];res=ntPage(w);} // brief redraw retry
+  if(!res)continue; // auxiliary/non-chat window: does NOT compete
+  NSMutableDictionary *m=[res mutableCopy];
+  m[@"windowCount"]=@(vis+minimized);
+  m[@"chatWindowCount"]=@((NSInteger)chats.count+1);
+  m[@"auxiliaryWindowCount"]=@(vis-(NSInteger)chats.count-1);
+  [chats addObject:@{@"win":w,@"res":m,@"room":res[@"room"]?:@""}];
+ }
+ CFRelease(app);
+ if(!vis){ntObserveReason=@"window_minimized";return nil;}
+ if(!chats.count){ntObserveReason=@"non_chat_page";return nil;}
+ if(chats.count==1)return chats.firstObject[@"res"];
+ // More than one REAL chat window: verify the target conversation before trusting any read.
+ NSMutableArray *hits=[NSMutableArray array];
+ if(wantRoom.length)for(NSDictionary *c in chats)if([c[@"room"] isEqual:wantRoom])[hits addObject:c];
+ if(hits.count==1)return hits.firstObject[@"res"];
+ if(!wantRoom.length){
+  for(id pref in @[axFocused?:NSNull.null,axMain?:NSNull.null]){
+   if([pref isKindOfClass:NSNull.class])continue;
+   for(NSDictionary *c in chats)if(CFEqual((__bridge CFTypeRef)c[@"win"],(__bridge CFTypeRef)pref)){hits=[@[c] mutableCopy];break;}
+   if(hits.count==1)break;
+  }
+  if(hits.count==1)return hits.firstObject[@"res"];
+ }
+ // Ambiguous target: pause sending/reading, but the listening service stays alive (4073 ReaderError guard).
+ ntObserveReason=(wantRoom.length&&!hits.count)?@"target_room_ambiguous":@"multiple_chat_windows";
+ return nil;
 }

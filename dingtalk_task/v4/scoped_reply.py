@@ -21,18 +21,24 @@ BG_MODES = ('background_visible', 'background_occluded')
 ACK_TEXTS = ('收到', '收到。', '谢谢，收到。', '收到，谢谢。')
 
 
+def _db_acct(db):
+    import account_guard as _ag
+    return _ag.resolve_db_account_id(db)
+
+
 def _authorized(db, room, person, policy):
     if (not policy['real_manual_send_enabled'] or policy['real_send_emergency_stop']
             or policy['boot_session_id'] in ('', 'boot-default', None)
             or room not in policy['real_send_authorized_rooms']
             or person not in policy['real_send_authorized_contacts']):
         return False
+    aid = _db_acct(db)
     peers = db.execute('''SELECT i.person, p.identity_status, i.auto_link_blocked, l.person_id
         FROM conversations c JOIN identities i ON i.room=c.id
         LEFT JOIN identity_links l ON l.identity_id=i.id
         LEFT JOIN people p ON p.id=i.person AND p.platform=c.platform AND p.account_id=c.account_id
-        WHERE c.id=? AND c.platform='dingtalk' AND c.account_id='default' AND c.kind='direct'
-          AND c.identity_status='confirmed' AND i.sender_type='human' ''', (room,)).fetchall()
+        WHERE c.id=? AND c.platform='dingtalk' AND c.account_id=? AND c.kind='direct'
+          AND c.identity_status='confirmed' AND i.sender_type='human' ''', (room, aid)).fetchall()
     return len(peers) == 1 and tuple(peers[0]) == (person, 'confirmed', 0, person)
 
 
@@ -43,6 +49,7 @@ def _test_pair(db, room, person, receipt, policy):
             or room not in policy['real_send_authorized_rooms']
             or not executor._check_homonymous_ambiguity(db, room, person)['ok']):
         return None
+    aid = _db_acct(db)
     rows = db.execute('''SELECT i.id,e.id,e.body,r.body_hash FROM real_send_receipts r
         JOIN real_send_authorizations a ON a.confirmation_id=r.confirmation_id AND a.consumed_task_id=r.task_id
         JOIN context_events e ON e.id=r.self_event_id AND e.room=r.room_id AND e.direction='self'
@@ -51,7 +58,7 @@ def _test_pair(db, room, person, receipt, policy):
         JOIN people p ON p.id=i.person AND p.platform=c.platform AND p.account_id=c.account_id
         JOIN identity_links l ON l.identity_id=i.id AND l.person_id=p.id
         WHERE r.id=? AND r.room_id=? AND r.person_id=? AND r.room_kind='direct'
-          AND r.platform='dingtalk' AND r.account_id='default' AND r.is_simulated=0
+          AND r.platform='dingtalk' AND r.account_id=? AND r.is_simulated=0
           AND r.reply_kind='single_test' AND r.final_status IN ('CONFIRMED_LOCAL','DELIVERED')
           AND r.anomaly=0 AND r.needs_manual_check=0 AND r.platform_message_key!=''
           AND e.message_key=r.platform_message_key AND r.body_hash=a.body_hash
@@ -63,7 +70,7 @@ def _test_pair(db, room, person, receipt, policy):
           AND (SELECT count(*) FROM identities WHERE room=c.id AND sender_type!='self')=1
           AND (SELECT count(*) FROM conversations WHERE title=c.title AND account_id=c.account_id AND platform=c.platform)=1
           AND NOT EXISTS (SELECT 1 FROM context_events x WHERE x.room=c.id AND x.direction='other' AND x.author IS NOT i.id)
-        ''', (receipt,room,person)).fetchall()
+        ''', (receipt,room,person,aid)).fetchall()
     if len(rows)!=1 or adapters.message_text_hash(rows[0][2])!=rows[0][3]:
         return None
     return tuple(rows[0][:2])
@@ -157,13 +164,14 @@ def configure(db, room, person, *, minutes=0, confirmed=False, test_receipt=None
 
 def active(db):
     has_dm = False
+    aid = _db_acct(db)
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ack_grants'").fetchone():
         has_dm = bool(db.execute('''SELECT 1 FROM ack_grants g JOIN real_send_policies p
             ON p.boot_session_id=g.boot AND p.version_no=g.version
             JOIN inbox_draft_consent c ON c.epoch=g.epoch AND c.enabled=1
             JOIN inbox_draft_grants d ON d.epoch=c.epoch AND d.revoked_at IS NULL
-            WHERE p.platform='dingtalk' AND p.account_id='default' AND g.expires>? LIMIT 1''',
-            (time.time(),)).fetchone())
+            WHERE p.platform='dingtalk' AND p.account_id=? AND g.expires>? LIMIT 1''',
+            (aid, time.time())).fetchone())
     if has_dm:
         return True
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='group_auto_rules'").fetchone():
@@ -322,7 +330,7 @@ def observe_baseline(db, h, title, rows, *, baseline_cap_event_id=None):
     if db.in_transaction or not active(db):
         return
     room = h.get('active_room_id')
-    if (not room or not h.get('live_account_verified') or h.get('account_id')!='default'
+    if (not room or not h.get('live_account_verified') or h.get('account_id')!=_db_acct(db)
             or not h.get('session_verified') or not h.get('bottom_evidence_trusted')
             or not h.get('window_bound') or h.get('chat_window_count')!=1 or h.get('in_history_browse_mode')
             or not h.get('visible_tail_event_id') or h['visible_tail_event_id']!=h.get('latest_db_event_id')):
@@ -874,6 +882,11 @@ def _refresh_health_with_live_window_probe(base_h, *, allow_idle_foreground=Fals
     out['window_onscreen'] = ws.get('onscreen')
     out['window_fully_covered'] = ws.get('fully_covered')
     out['window_covered_ratio'] = ws.get('covered_ratio')
+    # 4080: never lose the unattended-session flags when refreshing live window health.
+    out['screen_locked'] = bool(ws.get('screen_locked'))
+    out['display_asleep'] = bool(ws.get('display_asleep'))
+    out['unattended_session'] = bool(ws.get('unattended_session')
+                                    or ws.get('screen_locked') or ws.get('display_asleep'))
     if ws.get('number') is not None:
         out['window_number'] = ws.get('number')
     if ws.get('window_count') is not None:
@@ -901,10 +914,24 @@ class _LiveAdapter(adapters.DingTalkRealSendAdapter):
         self.item = item
         self.allow_idle_foreground = bool(allow_idle_foreground)
         self._ax_binding = (0,0)
+        # 4077: Per-phase short-TTL memoization eliminates back-to-back duplicate window_probe /
+        # validate_target subprocesses within the SAME pre-write step (<0.35s/0.6s), while ALWAYS
+        # invalidating completely before post-write `confirm_submission()`!
+        self._cached_live_health = None   # (monotonic_ts, dict)
+        self._cached_valid_target = None  # (monotonic_ts, spec_key, result_dict)
+
+    def _invalidate_live_caches(self):
+        self._cached_live_health = None
+        self._cached_valid_target = None
 
     def _get_live_health(self):
+        now_m = time.monotonic()
+        if self._cached_live_health and (now_m - self._cached_live_health[0]) <= 0.35:
+            return dict(self._cached_live_health[1])
         base = self.health_dict if (self.allow_idle_foreground and isinstance(self.health_dict, dict)) else super()._get_live_health()
-        return _refresh_health_with_live_window_probe(base, allow_idle_foreground=self.allow_idle_foreground)
+        fresh = _refresh_health_with_live_window_probe(base, allow_idle_foreground=self.allow_idle_foreground)
+        self._cached_live_health = (now_m, dict(fresh))
+        return fresh
 
     def _run_bridge_inspect(self, window_number=None):
         pid, win = self._ax_binding
@@ -944,19 +971,38 @@ class _LiveAdapter(adapters.DingTalkRealSendAdapter):
             meta = {}
             from native_reply import reread
             title, rows = reread(self.db,room,meta)
-            w = sync.window_state()
+            # Reuse fresh live window_probe within 350ms (post-write always invalidates first!)
+            now_m = time.monotonic()
+            if self._cached_live_health and (now_m - self._cached_live_health[0]) <= 0.35 and self._cached_live_health[1].get('window_number'):
+                _ch = self._cached_live_health[1]
+                w = {
+                    'ok': True, 'window_bound': _ch.get('window_bound'), 'number': _ch.get('window_number'),
+                    'dingtalk_pid': _ch.get('dingtalk_pid'), 'ime_composing': _ch.get('ime_composing', False),
+                    'user_typing': _ch.get('user_typing', False), 'window_mode_7': _ch.get('window_mode_7'),
+                }
+            else:
+                w = sync.window_state()
             allowed_modes = (*BG_MODES, 'foreground_visible') if self.allow_idle_foreground else BG_MODES
             if (not w.get('ok') or not w.get('window_bound') or w.get('number') != spec['expected_window_number']
                     or w.get('dingtalk_pid') != spec['expected_dingtalk_pid'] or w.get('ime_composing',True)
                     or (not post_write and w.get('user_typing',True)) or sync.scrolling() or w.get('window_mode_7') not in allowed_modes):
                 self._last_match_reason = f"win(ok={w.get('ok')},wb={w.get('window_bound')},wn={w.get('number')}!={spec.get('expected_window_number')},pid={w.get('dingtalk_pid')},ime={w.get('ime_composing')},ut={w.get('user_typing')},scr={sync.scrolling()},m7={w.get('window_mode_7')})"
                 return False
+            expected_acct = _db_acct(self.db)
             acct = sync.resolve_real_account_evidence(self.db, observed_self_label=meta.get('self_label'),
                 observed_dingtalk_pid=w['dingtalk_pid'])
-            if not acct['live_account_verified'] or acct['account_id']!='default':
+            if not acct['live_account_verified'] or acct['account_id']!=expected_acct:
                 self._last_match_reason = f"acct({acct.get('live_account_verified')},{acct.get('account_id')})"
                 return False
-            bot = sync.verify_visible_chat_bottom(self.db, room, rows, scroll_cursor=meta.get('scroll_cursor'))
+            # 4077: `reread()` already ran `ntObserve()` and proved native scrollbar >=0.9999 + doc bottom geometry;
+            # pass that independent bottom evidence directly instead of spawning a redundant `bottom_geometry_probe`!
+            _ib = (
+                {'independent_bottom_evidence': True, 'room': title, 'jump_hint': False,
+                 'has_content_geometry': True, 'at_bottom_geometry': True}
+                if (meta.get('reader_path') == 'native_table' and meta.get('read_only') and meta.get('native_bottom'))
+                else None
+            )
+            bot = sync.verify_visible_chat_bottom(self.db, room, rows, scroll_cursor=meta.get('scroll_cursor'), independent_bottom=_ib)
             if self.item['context_version'].startswith('test-'):
                 pin = _pin(self.db,room,self.item['person_id'],self.item['context_version'],
                            executor.get_real_send_policy(self.db))
@@ -981,15 +1027,30 @@ class _LiveAdapter(adapters.DingTalkRealSendAdapter):
         if not all(binding) or self._ax_binding not in ((0,0),binding):
             return dict(ok=False,code='background_ax_unverified',reason='binding_missing')
         self._ax_binding = binding
+        expected_acct = _db_acct(self.db)
+        spec_key = (int(target_spec.get('room_id') or 0), str(target_spec.get('room_kind') or ''),
+                    str(target_spec.get('account_id') or expected_acct), binding)
+        now_m = time.monotonic()
+        if (self._cached_valid_target and self._cached_valid_target[1] == spec_key
+                and (now_m - self._cached_valid_target[0]) <= 0.65):
+            return dict(self._cached_valid_target[2])
+        self._cached_live_health = None
         result = super().validate_target(target_spec)
         if result.get('ok') and not self._matches(target_spec):
             return dict(ok=False, code='live_target_changed', reason=getattr(self, '_last_match_reason', ''))
+        if result.get('ok'):
+            self._cached_valid_target = (time.monotonic(), spec_key, dict(result))
         return result
 
     def confirm_submission(self, target_spec, body, confirmation):
+        # 4077: ALWAYS invalidate ALL pre-write caches before post-write submission verification
+        # so emergency stop, auth revoke, new peer message, self reply, or window/composer changes
+        # are ALWAYS caught fresh right before submit_once()!
+        self._invalidate_live_caches()
         result = super().confirm_submission(target_spec, body, confirmation)
         # Only repeat read-only checks, never prepare, submit or replay a claim.
         if result.get('code') == 'real_account_unverified':
+            self._invalidate_live_caches()
             result = self._recheck_before_submit(result, target_spec, body, confirmation)
         if result.get('ok') and (not self._matches(target_spec, post_write=True) or time.time() >= confirmation['expires_at_ts']
                 or candidate(self.db, target_spec['room_id'], time.time(), submitting_task=target_spec['task_id']) != self.item):
@@ -1001,8 +1062,9 @@ class _LiveAdapter(adapters.DingTalkRealSendAdapter):
         pid, win = self._ax_binding
         room = self.item['room_id']
         tail = self.item['trigger_event_ids'][-1]
+        expected_acct = _db_acct(self.db)
         if (not pid or not win or (pid, win) != (spec.get('expected_dingtalk_pid'), spec.get('expected_window_number'))
-                or room != spec.get('room_id') or spec.get('account_id','default') != 'default'):
+                or room != spec.get('room_id') or spec.get('account_id', expected_acct) != expected_acct):
             return failure
         for delay in (0.2, 0.45, 0.65, 0.8):
             if bg.STOP.exists() or time.time()+delay+1 >= confirmation['expires_at_ts']:
@@ -1017,7 +1079,7 @@ class _LiveAdapter(adapters.DingTalkRealSendAdapter):
                     or not 0 <= now-float(h.get('heartbeat') or 0) < 10
                     or h.get('dingtalk_pid') != pid or h.get('window_number') != win
                     or h.get('active_room_id') not in (None,room) or h.get('visible_tail_event_id') != tail
-                    or h.get('account_id') != 'default' or h.get('auto_sync_paused') or h.get('in_history_browse_mode')
+                    or h.get('account_id') != expected_acct or h.get('auto_sync_paused') or h.get('in_history_browse_mode')
                     or (h.get('account_evidence_source') not in ('user_reconfirmed_binding','user_confirmed_binding','auto_reverified_after_restart')
                         and not (h.get('account_evidence_source') == 'native_read_only' and h.get('transient_probe_status')))
                     or bg.STOP.exists() or bg.scrolling()):
@@ -1066,8 +1128,8 @@ def _dispatch(db, h, item, *, allow_idle_foreground=False):
         global _last_dispatch_outcome
         con = None
         try:
-            con = sqlite3.connect(Path(path).as_uri()+'?mode=rw', uri=True, timeout=3)
-            con.execute('PRAGMA foreign_keys=ON')
+            import config as _cfg
+            con = _cfg.open_unified_db(path, readonly=False, timeout=3.0, attach_context=True, require_verified=True)
             _last_dispatch_outcome = str(tick(con, health, expected=item, allow_idle_foreground=allow_idle_foreground) or '')
         except Exception as exc:
             # Never retry a claimed submission. Receipts remain authoritative.
@@ -1082,6 +1144,7 @@ def _dispatch(db, h, item, *, allow_idle_foreground=False):
 
 
 def tick(db, h, *, dispatch=False, expected=None, allow_idle_foreground=False):
+    global _last_dispatch_detail
     if db.in_transaction or not active(db):
         return 'inactive'
     try:
@@ -1090,10 +1153,11 @@ def tick(db, h, *, dispatch=False, expected=None, allow_idle_foreground=False):
             return 'paused_by_user'
     except Exception:
         pass
+    expected_acct = _db_acct(db)
     allowed_modes = (*BG_MODES, 'foreground_visible') if allow_idle_foreground else BG_MODES
     if (not all(h.get(k) for k in ('session_verified','window_bound','live_account_verified','storage_ok',
             'bottom_evidence_trusted','window_number','dingtalk_pid','active_room_id'))
-            or h.get('account_id')!='default' or h.get('chat_window_count')!=1 or h.get('in_history_browse_mode')
+            or h.get('account_id')!=expected_acct or h.get('chat_window_count')!=1 or h.get('in_history_browse_mode')
             or h.get('user_typing',True) or h.get('ime_composing',True) or h.get('auto_sync_paused')
             or h.get('window_mode_7') not in allowed_modes or not 0<=time.time()-h.get('_live_account_read_at',0)<6):
         return 'waiting_verified_window'
@@ -1132,8 +1196,7 @@ def tick(db, h, *, dispatch=False, expected=None, allow_idle_foreground=False):
         return 'already_claimed'
     adapter = _LiveAdapter(db,item,allow_idle_foreground=True,health_dict=h) if allow_idle_foreground else _LiveAdapter(db,item)
     if not adapter.is_simulator:
-        global _last_dispatch_detail
-        check=adapter.validate_target(dict(room_id=room,room_kind=('group' if is_group else 'direct'),account_id='default',
+        check=adapter.validate_target(dict(room_id=room,room_kind=('group' if is_group else 'direct'),account_id=expected_acct,
             expected_window_number=h['window_number'],expected_dingtalk_pid=h['dingtalk_pid']))
         if not check.get('ok'):
             detail = f"validate:{check.get('code') or 'unknown'}|{check.get('reason') or check.get('reason_zh') or ''}"
@@ -1163,6 +1226,13 @@ def tick(db, h, *, dispatch=False, expected=None, allow_idle_foreground=False):
             import message_ledger as ml
             if outcome in ('CONFIRMED_LOCAL', 'DELIVERED'):
                 ml.sync_from_inbox_job(db, tail, 'auto_replied', reason=outcome, receipt_id=receipt_id)
+                # 逻辑增量 4073: close the draft job once the real send is confirmed. Leaving it
+                # `draft_ready` made the workbench keep listing an already-sent draft as
+                # “待审核的 GPT 草稿 · 未发送” and inflated pending-draft counts indefinitely.
+                db.execute(
+                    "UPDATE inbox_draft_jobs SET status='auto_replied' WHERE room=? AND tail=? AND status='draft_ready'",
+                    (room, tail),
+                )
             elif outcome in ('CANCELLED', 'BLOCKED') and receipt_id:
                 ml.record_stopped_send(db, tail, receipt_id)
             elif outcome in ('OUTCOME_UNKNOWN', 'MANUAL_ACTION_REQUIRED'):
@@ -1173,8 +1243,12 @@ def tick(db, h, *, dispatch=False, expected=None, allow_idle_foreground=False):
                 )
         except Exception:
             pass
-    if outcome in ('CONFIRMED_LOCAL', 'DELIVERED') and not adapter.is_simulator and not allow_idle_foreground:
-        _mark_dingtalk_read_if_idle(int(h.get('window_number') or 0))
+    if outcome in ('CONFIRMED_LOCAL', 'DELIVERED') and not adapter.is_simulator:
+        if not allow_idle_foreground:
+            try:
+                _mark_dingtalk_read_if_idle(int(h.get('window_number') or 0))
+            except Exception:
+                pass
     return outcome
 
 

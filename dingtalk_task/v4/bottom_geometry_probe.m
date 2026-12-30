@@ -50,7 +50,7 @@ int main(int argc,char **argv){@autoreleasepool{
  [NSApplication sharedApplication];[NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
  if(!AXIsProcessTrusted()){fprintf(stdout,"{\"ok\":false,\"reason\":\"accessibility_not_trusted\",\"independent_bottom_evidence\":false}\n");return 2;}
  NSString *wantRoom=nil;if(argc>=3&&strcmp(argv[1],"--room-title")==0)wantRoom=[NSString stringWithUTF8String:argv[2]];NSDictionary *d=wantRoom?observeExactRoom(wantRoom):observeDD();
- if(!d){NSDictionary *nt=ntObserve();if(nt&&(!wantRoom||[nt[@"room"] isEqual:wantRoom])){
+ if(!d){NSDictionary *nt=ntObserve(wantRoom);if(nt&&(!wantRoom||[nt[@"room"] isEqual:wantRoom])){
    int budget=2500;NSMutableArray *hints=[NSMutableArray array];scanHints(nt[@"web"],0,&budget,hints);
    BOOL valid=budget>0&&!hints.count&&[nt[@"nativeBottom"] boolValue];
    NSDictionary *report=@{@"ok":@YES,@"room":nt[@"room"],@"reason":@"native_scrollbar_geometry",@"jump_hint":@(hints.count>0),@"has_content_geometry":@YES,@"at_bottom_geometry":@(valid),@"independent_bottom_evidence":@(valid)};

@@ -128,9 +128,17 @@ def upsert_ledger_entry(
     model_name='',
     cost_cny=None,
     platform='dingtalk',
-    account_id='default',
+    account_id=None,
     now_ts=None,
 ):
+    import account_switch as _asw
+    _lc = _asw.guard_business_lifecycle(
+        db,
+        op_name='message_ledger.upsert_ledger_entry',
+        require_verified=True,
+        expected_account_id=account_id,
+    )
+    eff_account_id = _lc['account_uuid']
     install_ledger(db)
     ts = float(now_ts if now_ts is not None else time.time())
     rec_ts = float(received_at if received_at is not None else ts)
@@ -156,7 +164,7 @@ def upsert_ledger_entry(
             return cur_term
     params = (
         str(platform or 'dingtalk'),
-        str(account_id or 'default'),
+        eff_account_id,
         int(room_id),
         int(person_id) if person_id is not None else None,
         int(tail_event_id),
@@ -374,7 +382,7 @@ def reconcile_review_ledger_consistency(db, *, now_ts=None):
     """Build 4056 #2: Reconcile any drift between `inbox_review` and `message_processing_ledger`
     (non-destructive; never deletes rows; accurately reflects manual-reply vs user-dismiss vs expired)."""
     if db.in_transaction:
-        return {'ok': False, 'reason': 'in_transaction', 'fixed_closed': 0, 'fixed_open': 0}
+        return {'ok': False, 'reason': 'in_transaction', 'fixed_closed': 0, 'fixed_open': 0, 'fixed_jobs_closed': 0}
     if not (
         db.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_review'").fetchone()
         and db.execute("SELECT 1 FROM sqlite_master WHERE name='message_processing_ledger'").fetchone()
@@ -417,6 +425,19 @@ def reconcile_review_ledger_consistency(db, *, now_ts=None):
                     fixed_receipt_sync += record_stopped_send(db, int(tail), str(rid_str or ''))
                 except Exception:
                     pass
+    if has_jobs and has_claims and has_receipts:
+        # 逻辑增量 4073: historical drift repair — a draft job whose scoped-ack send is already
+        # CONFIRMED_LOCAL/DELIVERED must not stay `draft_ready` (would keep showing as unsent draft).
+        with db:
+            fixed_jobs_closed = db.execute(
+                """UPDATE inbox_draft_jobs SET status='auto_replied'
+                   WHERE status='draft_ready' AND EXISTS (
+                     SELECT 1 FROM ack_claims a JOIN real_send_receipts r ON r.task_id=a.task
+                     WHERE a.tail=inbox_draft_jobs.tail AND r.room_id=inbox_draft_jobs.room
+                       AND r.is_simulated=0 AND r.final_status IN ('CONFIRMED_LOCAL','DELIVERED'))"""
+            ).rowcount
+    else:
+        fixed_jobs_closed = 0
     if has_jobs:
         # Align `turn_unconfirmed` jobs whose ledger fell through to `待人工审核` -> `发送结果不确定`
         tu_rows = db.execute(
@@ -490,7 +511,7 @@ def reconcile_review_ledger_consistency(db, *, now_ts=None):
                         db, room, tail, terminal_state='已取消', terminal_reason='orphaned_job_no_review_card',
                         now_ts=ts,
                     )
-    return {'ok': True, 'fixed_closed': fixed_closed, 'fixed_orphaned': fixed_orphaned, 'fixed_receipt_sync': fixed_receipt_sync, 'fixed_open': 0}
+    return {'ok': True, 'fixed_closed': fixed_closed, 'fixed_orphaned': fixed_orphaned, 'fixed_receipt_sync': fixed_receipt_sync, 'fixed_jobs_closed': fixed_jobs_closed, 'fixed_open': 0}
 
 
 def query_today_summary(db, *, now_ts=None):

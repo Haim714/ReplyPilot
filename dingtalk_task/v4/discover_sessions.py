@@ -10,8 +10,7 @@ import argparse, hashlib, json, os, re, sqlite3, subprocess, time
 from pathlib import Path
 
 import auto_sync
-from config import PROFILE
-from config import db_path
+from config import PROFILE, db_path
 from sync import Timeline, norm, is_time_label
 
 HERE = Path(__file__).resolve().parent
@@ -616,10 +615,12 @@ def resolve_preview(db, room_id, preview, new_event_ids=None, min_event_id=None,
             and tail[6] and tail[2]=='other' and tail[5]=='human' and hint=='label:'+tail[3]
             and stripped.startswith(tail[3]) and '@' in stripped):
         from sidebar_evidence import mention_shape, repeated_mention_suffix
+        import account_guard as _ag
+        _acct = _ag.resolve_db_account_id(db)
         hints=db.execute('''SELECT m.preview_text FROM multichannel_candidates m
             JOIN session_sync_batches b ON b.room_id=m.room_id AND b.baseline_event_id=m.baseline_max_event_id
               AND b.baseline_position=m.baseline_max_position
-            JOIN conversations c ON c.id=b.room_id AND c.kind='group' AND c.platform='dingtalk' AND c.account_id='default'
+            JOIN conversations c ON c.id=b.room_id AND c.kind='group' AND c.platform='dingtalk' AND c.account_id=?
             WHERE m.room_id=? AND m.baseline_max_event_id=? AND b.baseline_position+1=?
               AND b.expected_incoming_count=1 AND b.peak_unread_count=1 AND m.unread_hint=1
               AND b.superseded_by_batch_id IS NULL AND b.history_isolated=0 AND m.sender_candidate=?
@@ -628,7 +629,7 @@ def resolve_preview(db, room_id, preview, new_event_ids=None, min_event_id=None,
               AND json_extract(m.source_evidences_json,'$[0].source_key') LIKE 'session:'||b.task_id||':%'
               AND EXISTS(SELECT 1 FROM sender_evidence x WHERE x.room=c.id AND x.event_id=?
                  AND x.message_key=? AND x.sender_source='header_name' AND x.sender_label=m.sender_candidate)''',
-            (room_id,min_event_id,tail[4],tail[3],tail[0],tail[6])).fetchall()
+            (_acct,room_id,min_event_id,tail[4],tail[3],tail[0],tail[6])).fetchall()
         if len(hints)==1 and _strip_preview_badges(hints[0][0])==stripped:
             original=hints[0][0]
             if (mention_shape(original,tail[1],tail[3])=='mention_extra_review'

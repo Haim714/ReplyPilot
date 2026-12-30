@@ -3,11 +3,7 @@
 // Calls v4/decision_engine.py (strictly local, ZERO cloud fees, ZERO real message sending).
 
 static NSString *decisionEngineScriptPath(void){
- NSString *env=NSProcessInfo.processInfo.environment[@"XINJIAN_V4_DIR"];
- if(env.length)return [env stringByAppendingPathComponent:@"decision_engine.py"];
- NSString *fixed=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ReplyPilot/v4/decision_engine.py"];
- if([NSFileManager.defaultManager isReadableFileAtPath:fixed])return fixed;
- return [[NSBundle.mainBundle.bundlePath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"decision_engine.py"];
+ return xjRuntimePath(@"decision_engine.py");
 }
 
 static NSDictionary *runDecisionEngineCLI(NSArray<NSString*> *subArgs){

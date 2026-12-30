@@ -36,8 +36,10 @@ import verify_personal_rules as V
 # ---------------------------------------------------------------------------
 class MessageIsolation(unittest.TestCase):
     def setUp(self):
-        self.t = sync.Timeline(':memory:')
+        import test_account_fixture as taf
+        self.t = sync.Timeline(':memory:', account_id=taf.TEST_ACCOUNT_UUID)
         self.db = self.t.db
+        taf.stamp_test_db(self.db, taf.TEST_ACCOUNT_UUID)
 
     def tearDown(self):
         self.db.close()

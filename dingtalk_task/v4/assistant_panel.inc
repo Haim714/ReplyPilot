@@ -7,11 +7,7 @@
 // - Drafts stay local inside workbench; ZERO auto-writing into DingTalk & ZERO auto-send!
 
 static NSString *aiAssistantScriptPath(void){
- NSString *env=NSProcessInfo.processInfo.environment[@"XINJIAN_V4_DIR"];
- if(env.length)return [env stringByAppendingPathComponent:@"ai_assistant.py"];
- NSString *fixed=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ReplyPilot/v4/ai_assistant.py"];
- if([NSFileManager.defaultManager isReadableFileAtPath:fixed])return fixed;
- return [[NSBundle.mainBundle.bundlePath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"ai_assistant.py"];
+ return xjRuntimePath(@"ai_assistant.py");
 }
 
 static NSString *xjKeychainStatusOnly(void){
@@ -50,11 +46,7 @@ static NSString *xjLoadWandAPIKey(NSString **outStatus){
 }
 
 static NSString *xjWandDraftBinaryPath(void){
- NSString *env=NSProcessInfo.processInfo.environment[@"XINJIAN_V4_DIR"];
- if(env.length)return [env stringByAppendingPathComponent:@"WandDraft"];
- NSString *fixed=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ReplyPilot/v4/WandDraft"];
- if([NSFileManager.defaultManager isExecutableFileAtPath:fixed])return fixed;
- return [[NSBundle.mainBundle.bundlePath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"WandDraft"];
+ return xjRuntimePath(@"WandDraft");
 }
 
 static NSString *xjRunWandDraftControl(NSArray<NSString*> *args, NSString *stdinLine){

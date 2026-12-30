@@ -1,8 +1,10 @@
 // Private chat controls live in the existing control center, not a script window.
 -(NSDictionary *)dmCall:(NSDictionary *)request{
+ NSString *dbp=contactsDBPath();
+ if(!dbp.length)return @{@"ok":@NO,@"message":@"未选择活动账号，请先在「账号管理中心」选择或核实账号。"};
  NSString *script=[[replyExecutionScriptPath() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"desk_rules.py"];
  NSTask *t=[NSTask new];t.executableURL=[NSURL fileURLWithPath:contactsPythonPath()];
- t.arguments=@[@"-B",script,contactsDBPath()];NSPipe *input=NSPipe.pipe,*output=NSPipe.pipe;
+ t.arguments=@[@"-B",script,dbp];NSPipe *input=NSPipe.pipe,*output=NSPipe.pipe;
  t.standardInput=input;t.standardOutput=output;t.standardError=NSFileHandle.fileHandleWithNullDevice;
  NSDictionary *failure=@{@"ok":@NO,@"message":@"未读取到设置，请检查 数据盘 磁盘和监听服务。"};
  if(![t launchAndReturnError:nil])return failure;

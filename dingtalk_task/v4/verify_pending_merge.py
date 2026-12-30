@@ -1,6 +1,10 @@
 from tempfile import TemporaryDirectory
 from pathlib import Path
 from sync import Timeline,digest_rows
+from test_account_fixture import TEST_ACCOUNT_UUID
+
+def _tl():
+    return Timeline(':memory:', account_id=TEST_ACCOUNT_UUID)
 
 def row(direction,sender,body,stamp=None):return [None,direction,sender,body,stamp]
 
@@ -8,7 +12,7 @@ def check(ok,msg):
     if not ok:raise AssertionError(msg)
 
 def bridge_test():
-    t=Timeline(':memory:')
+    t=_tl()
     t.ingest('A',[row('other','甲','m%d'%i) for i in range(8,13)],'history')
     pending=[row('other','甲','m%d'%i) for i in range(1,6)]
     t.ingest('A',pending,'history')
@@ -27,7 +31,7 @@ def bridge_test():
     t.db.close()
 
 def duplicate_send_test():
-    t=Timeline(':memory:')
+    t=_tl()
     a=row('other','甲','重复');b=row('other','乙','B');c=row('other','丙','C')
     t.ingest('D',[a,b,c],'history')
     t.ingest('D',[a,b,c,a],'history')
@@ -40,7 +44,7 @@ def duplicate_send_test():
     t.db.close()
 
 def bot_stream_test():
-    t=Timeline(':memory:')
+    t=_tl()
     q=row('self','','问题')
     thinking=row('other','AI小钉','思考中...\n任务列表我的任务进入项目AI听记')
     final=row('other','AI小钉','@甲 回答内容\n任务列表我的任务进入项目AI听记')
@@ -60,7 +64,7 @@ def bot_stream_test():
     t.db.close()
 
 def single_duplicate_test():
-    t=Timeline(':memory:')
+    t=_tl()
     a=row('other','甲','同一句')
     t.ingest('E',[a],'history')
     t.ingest('E',[a,a],'history')
@@ -70,7 +74,7 @@ def single_duplicate_test():
     t.db.close()
 
 def sender_upgrade_test():
-    t=Timeline(':memory:')
+    t=_tl()
     t.ingest('F',[row('other','身份未确认','你好')],'history')
     t.ingest('F',[row('other','张三','你好')],'history')
     label=t.db.execute("select coalesce(label,'') from events left join identities on author=identities.id order by position").fetchone()[0]
@@ -79,7 +83,7 @@ def sender_upgrade_test():
     t.db.close()
 
 def cluster_tail_test():
-    t=Timeline(':memory:')
+    t=_tl()
     base=[row('other','甲','旧1'),row('other','乙','旧2'),row('other','AI小钉','旧答')]
     t.ingest('H',base,'history')
     s1=[base[-1],row('self','','新问'),row('other','AI小钉','新答草稿')]
@@ -98,7 +102,7 @@ def cluster_tail_test():
     t.db.close()
 
 def mirror_direction_test():
-    t=Timeline(':memory:')
+    t=_tl()
     t.ingest('I',[row('other','甲','前一条'),row('self','','我的问题'),row('other','AI小钉','我的回答')],'history')
     t.ingest('I',[row('other','身份未确认','我的问题'),row('other','AI小钉','我的回答')],'history')
     check(t.db.execute('select count(*) from events').fetchone()==(3,),'方向误判快照被当成新消息')

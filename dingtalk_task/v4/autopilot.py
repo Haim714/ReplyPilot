@@ -1,7 +1,7 @@
 """Zero-touch autopilot lifecycle, pending review cards, and user-confirmed review reply dispatch."""
+import config as rp_config
 import json
 import os
-import config as rp_config
 from pathlib import Path
 import subprocess
 import time
@@ -44,12 +44,120 @@ REASON_ZH = {
 }
 
 
-def ensure_runtime_ready(db, *, allow_start_listener=False):
+def _infer_base_root_from_db(db, explicit_base_root=None):
+    """P1-01: Resolve the account data root even when `ensure_runtime_ready(db)` is called with
+    default arguments (as in `desk_rules.py:198` from Workbench):
+      1. Explicit `base_root` if provided.
+      2. Active `account_context.current_context().base_root` if bound.
+      3. Infer `<root>` from an isolated DB path `<root>/账号数据/<storage_uuid>/unified.sqlite3`
+         when `<root>/账号管理/accounts.sqlite3` exists.
+      4. Default `account_registry.resolve_base_root(None)` (respecting `XINJIAN_DATA_ROOT`)."""
+    import account_context as _actx
+    import account_registry as _reg
+    if explicit_base_root is not None:
+        return Path(explicit_base_root)
+    ctx = _actx.current_context()
+    if ctx is not None and ctx.base_root is not None:
+        return Path(ctx.base_root)
+    if db is not None:
+        try:
+            for row in db.execute('PRAGMA database_list').fetchall():
+                if row[1] == 'main' and row[2]:
+                    p = Path(row[2]).resolve()
+                    # Pattern: <root>/账号数据/<storage_uuid>/unified.sqlite3
+                    if p.parent.parent.name == _reg.ACCOUNTS_DATA_DIR_NAME:
+                        cand_root = p.parent.parent.parent
+                        if _reg.registry_exists(cand_root):
+                            return cand_root
+        except Exception:
+            pass
+    return None
+
+
+def bootstrap_workbench_startup(*, base_root=None, boot_session_key=None, hold_session_lease=False):
+    """P1-01: Formal Workbench startup recovery entrypoint executed BEFORE any business operation
+    or background listener launch. Shares the cross-process lock & kernel app run-cycle lease with
+    `background_sync.bootstrap_background_startup` to avoid duplicate revocation or races."""
+    import account_switch as _asw
+    try:
+        rec = _asw.ensure_startup_recovery_completed(
+            boot_owner='workbench',
+            boot_session_key=boot_session_key,
+            revoke_business_authorizations=True,
+            hold_session_lease=hold_session_lease,
+            base_root=base_root,
+        )
+    except Exception as exc:
+        return {
+            'ok': False,
+            'ready_for_business': False,
+            'partial_failure': True,
+            'pending_cleanup_count': 0,
+            'error_code': type(exc).__name__,
+            'error': str(exc),
+        }
+    return {
+        'ok': bool(rec.get('ok')),
+        'ready_for_business': bool(rec.get('ok') and rec.get('ready_for_business', True)),
+        'already_completed': bool(rec.get('already_completed')),
+        'reused_boot_session': bool(rec.get('reused_boot_session')),
+        'reused_run_session': bool(rec.get('reused_run_session')),
+        'app_run_cycle_alive': bool(rec.get('app_run_cycle_alive')),
+        'partial_failure': bool(rec.get('partial_failure')),
+        'pending_cleanup_count': int(rec.get('pending_cleanup_count') or 0),
+        'interrupted_switch_recovered': bool(rec.get('interrupted_switch_recovered')),
+        'paused_accounts': list(rec.get('paused_accounts') or []),
+        'revoked_accounts': list(rec.get('revoked_accounts') or []),
+        'boot_session_key': rec.get('boot_session_key', ''),
+        'run_session_id': rec.get('run_session_id', ''),
+        'recovery': rec,
+    }
+
+
+def ensure_runtime_ready(db, *, allow_start_listener=False, base_root=None, boot_session_key=None, hold_session_lease=False):
     """Silently ensure background listener is running and return plain-Chinese status.
+    P1-01: UNCONDITIONALLY runs coordinated startup recovery even on default workbench calls
+    (e.g. `desk_rules.py:198` `ensure_runtime_ready(db, allow_start_listener=True)`), BEFORE
+    any business check or listener launch!
+    P0-03: Strictly enforces unified account lifecycle guard BEFORE starting background listener!
     P0-05: NEVER silently re-enables a user-disabled GPT master consent on startup!
     Never modifies TCC permissions, never re-signs binaries, never sends messages.
     """
+    import account_switch as _asw
     actions = []
+    eff_root = _infer_base_root_from_db(db, base_root)
+    boot_rec = bootstrap_workbench_startup(
+        base_root=eff_root,
+        boot_session_key=boot_session_key,
+        hold_session_lease=hold_session_lease,
+    )
+    if not boot_rec.get('ready_for_business'):
+        return {
+            'ok': False,
+            'account_guard_blocked': True,
+            'startup_recovery_blocked': True,
+            'partial_failure': bool(boot_rec.get('partial_failure', True)),
+            'pending_cleanup_count': int(boot_rec.get('pending_cleanup_count') or 0),
+            'error_code': boot_rec.get('error_code') or 'startup_recovery_incomplete',
+            'error': boot_rec.get('error') or '启动恢复存在未完成清理，禁止进入正常业务状态',
+            'startup_recovery': boot_rec,
+            'actions': actions,
+        }
+    try:
+        _asw.guard_business_lifecycle(
+            db,
+            op_name='autopilot.ensure_runtime_ready',
+            require_verified=True,
+        )
+    except Exception as _exc:
+        return {
+            'ok': False,
+            'account_guard_blocked': True,
+            'error_code': type(_exc).__name__,
+            'error': str(_exc),
+            'startup_recovery': boot_rec,
+            'actions': actions,
+        }
     if allow_start_listener and not svc.STOP.exists():
         try:
             if not (svc.loaded() and svc.busy()):
@@ -58,7 +166,10 @@ def ensure_runtime_ready(db, *, allow_start_listener=False):
         except (SystemExit, Exception):
             pass
 
-    return autopilot_summary(db, svc.read_health(), actions=actions)
+    out = autopilot_summary(db, svc.read_health(), actions=actions)
+    if isinstance(out, dict):
+        out['startup_recovery'] = boot_rec
+    return out
 
 
 def pause_autopilot(db, *, minutes=15, reason=''):
@@ -80,7 +191,13 @@ def pause_autopilot(db, *, minutes=15, reason=''):
 
 
 def resume_autopilot(db):
-    """P1-04: Resume automatic replies cleanly."""
+    """P1-04 & P0-03: Resume automatic replies cleanly ONLY when account lifecycle guard passes."""
+    import account_switch as _asw
+    _asw.guard_business_lifecycle(
+        db,
+        op_name='autopilot.resume_autopilot',
+        require_verified=True,
+    )
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_state'").fetchone():
         with db:
             db.execute("DELETE FROM sync_state WHERE key IN ('autopilot_pause_until','autopilot_pause_reason')")
@@ -467,7 +584,14 @@ def send_review_reply(db, selection, body, *, adapter=None, now_ts=None):
     Strictly verifies target window/chat/identity through real_send_executor before sending.
     Never sends to a wrong chat; if DingTalk is on another chat, returns need_switch_chat=True.
     """
+    import account_switch as _asw
     import desk_rules
+    _lc = _asw.guard_business_lifecycle(
+        db,
+        op_name='autopilot.send_review_reply',
+        require_verified=True,
+    )
+    send_fence = _asw.capture_task_fence(require_verified=True)
     ts = float(now_ts if now_ts is not None else time.time())
     norm_body = DSA.normalize_message_text(body or '')
     if not norm_body:
@@ -493,8 +617,9 @@ def send_review_reply(db, selection, body, *, adapter=None, now_ts=None):
     if not hom.get('ok'):
         return {'ok': False, 'sent': False, 'message': hom.get('reason_zh') or '会话或联系人身份存在歧义，请在钉钉亲自回复。'}
 
+    import account_guard as _ag
     ad = adapter if adapter is not None else DSA.DingTalkRealSendAdapter(db=db)
-    vt = ad.validate_target({'room_id': room, 'account_id': 'default'})
+    vt = ad.validate_target({'room_id': room, 'account_id': _ag.resolve_db_account_id(db)})
     if not vt.get('ok'):
         code = str(vt.get('code') or '')
         why = str(vt.get('reason_zh') or '钉钉当前不在该聊天窗口')
@@ -552,6 +677,10 @@ def send_review_reply(db, selection, body, *, adapter=None, now_ts=None):
                     "UPDATE ack_grants SET boot=?, version=? WHERE expires=?",
                     (new_rpol['boot_session_id'], new_rpol['version_no'], dm.UNTIL_REVOKED),
                 )
+
+    _f_ok, _f_why = _asw.is_fence_valid(send_fence, require_verified=True)
+    if not _f_ok:
+        return {'ok': False, 'sent': False, 'error_code': 'account_fence_invalid', 'message': f'账号运行环境已变更或暂停（{_f_why}），已中止发送。'}
 
     cr = RSE.create_manual_confirmation(
         db,
@@ -639,13 +768,33 @@ POPUP_META_FILE = Path('/tmp/replypilot_review_popup.meta')
 
 
 def is_macos_screen_locked():
-    """P1-02: Detect macOS Screen Lock (CGSessionCopyCurrentDictionary) without stealing focus."""
-    if os.environ.get('XINJIAN_SCREEN_LOCKED_TEST') == '1':
+    """P1-02 / 4080: Detect macOS Screen Lock (CGSessionCopyCurrentDictionary) without stealing focus.
+
+    4080: the worker runtime has no pyobjc Quartz module, so the old pyobjc-based
+    path ALWAYS raised and silently returned False. That meant lock-screen state was
+    invisible to the Python side: review popup cards were never redacted and the popup
+    helper could still be launched onto a locked screen. Use ctypes directly instead.
+    """
+    if os.environ.get('XINJIAN_SCREEN_LOCKED_TEST') == '1' or os.environ.get('XINJIAN_SIMULATE_UNATTENDED') == '1':
         return True
     try:
-        import Quartz  # type: ignore
-        d = Quartz.CGSessionCopyCurrentDictionary()
-        return bool(d and d.get('CGSSessionScreenIsLocked'))
+        import ctypes
+        import ctypes.util
+        cg = ctypes.CDLL(ctypes.util.find_library('ApplicationServices'))
+        cf = ctypes.CDLL(ctypes.util.find_library('CoreFoundation'))
+        cg.CGSessionCopyCurrentDictionary.restype = ctypes.c_void_p
+        cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+        cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFBooleanGetValue.restype = ctypes.c_ubyte
+        cf.CFBooleanGetValue.argtypes = [ctypes.c_void_p]
+        d = cg.CGSessionCopyCurrentDictionary()
+        if not d:
+            return False
+        k = cf.CFStringCreateWithCString(None, b'CGSSessionScreenIsLocked', 0)
+        v = cf.CFDictionaryGetValue(ctypes.c_void_p(d), ctypes.c_void_p(k))
+        return bool(v and cf.CFBooleanGetValue(ctypes.c_void_p(v)))
     except Exception:
         return False
 
@@ -1047,7 +1196,7 @@ def recent_round_diagnostics(db, health=None, *, limit=20):
     """P1-04: Strictly desensitized per-round processing trace built solely from real DB records
     & receipts (ZERO raw chat bodies, ZERO real contact names, ZERO API keys)."""
     h = dict(health) if isinstance(health, dict) else svc.read_health()
-    lim = max(1, min(int(limit or 20), 50))
+    lim = max(1, min(int(limit or 20), 120))
     if not dm_modes.exists(db, 'events'):
         return []
     has_niq = dm_modes.exists(db, 'native_ingest_queue')
@@ -1228,7 +1377,19 @@ def export_desensitized_diagnostics(db, health=None, *, write_file=True, output_
     h = dict(health) if isinstance(health, dict) else svc.read_health()
     summary = autopilot_summary(db, h)
     ver = dfa.collect_version_details(h)
-    dbp = Path(config.db_path())
+    dbp_raw = ''
+    try:
+        dl = db.execute('PRAGMA database_list').fetchone()
+        if dl and len(dl) >= 3 and dl[2]:
+            dbp_raw = str(dl[2])
+    except Exception:
+        pass
+    if not dbp_raw:
+        try:
+            dbp_raw = str(config.db_path())
+        except Exception:
+            dbp_raw = str(config.runtime_state_dir(create=False) / 'memory.sqlite3')
+    dbp = Path(dbp_raw)
     vol = dbr.check_storage_volume(dbp)
     wal_p = Path(str(dbp) + '-wal')
     bdir = dbp.parent.parent / '备份' / 'auto_online'

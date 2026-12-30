@@ -169,8 +169,8 @@ class Controller(A.NSObject):
 if __name__=='__main__':
     app=A.NSApplication.sharedApplication();app.setActivationPolicy_(A.NSApplicationActivationPolicyRegular)
     try:
-        db=sqlite3.connect(config.db_path().as_uri()+'?mode=rw',uri=True,timeout=3)
-        db.execute('PRAGMA foreign_keys=ON');window,controller=build(db)
+        db=config.open_unified_db(config.db_path(), readonly=False, timeout=3.0)
+        window,controller=build(db)
     except Exception:
         alert('无法打开设置','请确认 数据盘 外接盘已连接，信笺助手正在运行。');raise SystemExit(1)
     window.center();window.makeKeyAndOrderFront_(None);app.activateIgnoringOtherApps_(True);app.run()

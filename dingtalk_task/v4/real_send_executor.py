@@ -243,12 +243,14 @@ def install_phase5_tables(db):
         db.execute("CREATE INDEX IF NOT EXISTS idx_rsr_intent ON real_send_receipts(reply_intent_key, final_status)")
 
 
-def compute_reply_intent_key(*, platform='dingtalk', account_id='default', room_id=0, trigger_event_ids=None, body='', send_intent='proactive_new'):
-    """P0-04 (#9, #10): Deduplicate concurrent or repeated confirmations for the exact same reply task."""
+def compute_reply_intent_key(*, platform='dingtalk', account_id=None, room_id=0, trigger_event_ids=None, body='', send_intent='proactive_new'):
+    """P0-04 (#9, #10) & P1-02: Deduplicate concurrent or repeated confirmations for the exact same reply task."""
+    import account_guard as _ag
+    eff_acct = _ag.assert_valid_account_uuid(account_id) if account_id is not None else _ag.resolve_db_account_id(None, None, allow_legacy_default=False)
     eids = sorted({int(x) for x in (trigger_event_ids or [])})
     if not eids:
         return ''
-    raw = f"{platform}|{account_id}|{int(room_id)}|{send_intent}|{eids}|{DSA.message_text_hash(body)}"
+    raw = f"{platform}|{eff_acct}|{int(room_id)}|{send_intent}|{eids}|{DSA.message_text_hash(body)}"
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:24]
 
 
@@ -272,7 +274,8 @@ def _capture_room_tail_baseline(db, room_id):
     }
 
 
-def rotate_boot_session_on_restart(db, *, platform='dingtalk', account_id='default', actor='restart'):
+def rotate_boot_session_on_restart(db, *, platform='dingtalk', account_id=None, actor='restart'):
+    account_id = _resolve_acct(db, account_id)
     """P0-06: Rotate boot_session_id on REAL service startup so unused old confirmations auto-invalidate!"""
     if _is_ro(db):
         return {'ok': False, 'error_code': 'db_read_only'}
@@ -299,7 +302,7 @@ def rotate_boot_session_on_restart(db, *, platform='dingtalk', account_id='defau
                WHERE platform=? AND account_id=? AND status='pending' AND boot_session_id!=?""",
             (platform, account_id, new_boot),
         )
-        if platform=='dingtalk' and account_id=='default':
+        if platform=='dingtalk' and account_id==_resolve_acct(db):
             import personal_rules as dm
             dm.rebind_on_restart(db,cur,new_boot,ts)
         return c.rowcount
@@ -349,7 +352,8 @@ def recover_real_send_tasks_on_restart(db, *, actor='service_restart_recovery'):
     return {'ok': True, 'recovered_outcome_unknown': unk_n, 'cancelled_pre_submit': prep_n}
 
 
-def on_service_startup(db, *, service_pid=None, dingtalk_pid=None, platform='dingtalk', account_id='default'):
+def on_service_startup(db, *, service_pid=None, dingtalk_pid=None, platform='dingtalk', account_id=None):
+    account_id = _resolve_acct(db, account_id)
     """P0-06 & P0-07: Official background listener daemon startup lifecycle hook (called ONCE per
     service process boot, NEVER on ordinary CLI reads!).
     1. Rotates `boot_session_id` and invalidates unused old confirmations;
@@ -408,7 +412,36 @@ def migrate_account_binding_compat(db, *, observed_dingtalk_pid=None, default_tt
     return {'ok': True, 'migrated': changed, 'binding': b}
 
 
-def get_real_send_policy(db, *, platform='dingtalk', account_id='default'):
+def _resolve_acct(db, account_id=None):
+    import account_guard as _ag
+    return _ag.resolve_db_account_id(db, account_id)
+
+
+def _registry_global_stop(db):
+    """Task 7.1 (T15): Check independent registry-level global emergency stop for this DB's root
+    or active account_context so switching accounts NEVER clears global emergency stop."""
+    try:
+        import account_context as _actx
+        import account_registry as _areg
+        import account_storage as _astor
+        eff_root = None
+        if db is not None:
+            row = db.execute('PRAGMA database_list').fetchone()
+            if row and row[2]:
+                eff_root = _astor._infer_base_root_for_db(Path(row[2]))
+        if eff_root is None:
+            cur = _actx.current_context()
+            if cur is not None:
+                eff_root = cur.base_root
+        if eff_root is not None and _areg.registry_exists(eff_root):
+            return _areg.get_global_emergency_stop(base_root=eff_root)
+    except Exception:
+        pass
+    return {'active': False, 'reason': '', 'at': ''}
+
+
+def get_real_send_policy(db, *, platform='dingtalk', account_id=None):
+    account_id = _resolve_acct(db, account_id)
     out = json.loads(json.dumps(DEFAULT_REAL_SEND_POLICY))
     boot_id = 'boot-default'
     ver = 1
@@ -426,6 +459,12 @@ def get_real_send_policy(db, *, platform='dingtalk', account_id='default'):
                 ver = int(r[2] or 1)
     except (sqlite3.Error, ValueError):
         pass
+    gstop = _registry_global_stop(db)
+    if gstop.get('active'):
+        out['real_send_emergency_stop'] = True
+        out['real_manual_send_enabled'] = False
+        out['real_auto_send_enabled'] = False
+        out['real_send_emergency_reason'] = gstop.get('reason') or out.get('real_send_emergency_reason') or '全局紧急停止生效中'
     out['real_auto_send_enabled'] = False
     out['real_send_authorized_rooms'] = sorted({int(x) for x in (out.get('real_send_authorized_rooms') or [])})
     out['real_send_authorized_contacts'] = sorted({int(x) for x in (out.get('real_send_authorized_contacts') or [])})
@@ -434,7 +473,8 @@ def get_real_send_policy(db, *, platform='dingtalk', account_id='default'):
     return out
 
 
-def save_real_send_policy(db, patch, *, platform='dingtalk', account_id='default', actor='user', _locked=False):
+def save_real_send_policy(db, patch, *, platform='dingtalk', account_id=None, actor='user', _locked=False):
+    account_id = _resolve_acct(db, account_id)
     if _is_ro(db):
         return {'ok': False, 'error_code': 'db_read_only', 'error': '数据库处于只读保护状态，无法修改真实发送策略'}
     if _locked and not db.in_transaction:
@@ -478,7 +518,8 @@ def save_real_send_policy(db, patch, *, platform='dingtalk', account_id='default
     return {'ok': True, 'policy': get_real_send_policy(db, platform=platform, account_id=account_id)}
 
 
-def trigger_real_send_emergency_stop(db, reason='用户点击紧急停止真实发送', *, platform='dingtalk', account_id='default', actor='user', now_ts=None):
+def trigger_real_send_emergency_stop(db, reason='用户点击紧急停止真实发送', *, platform='dingtalk', account_id=None, actor='user', now_ts=None):
+    account_id = _resolve_acct(db, account_id)
     if _is_ro(db):
         return {'ok': False, 'error_code': 'db_read_only', 'error': '数据库只读保护状态，无法激活真实发送紧急停止'}
     install_phase5_tables(db)
@@ -498,9 +539,12 @@ def trigger_real_send_emergency_stop(db, reason='用户点击紧急停止真实�
     return {'ok': True, 'real_send_emergency_stop': True, 'invalidated_confirmations': inv}
 
 
-def clear_real_send_emergency_stop(db, *, platform='dingtalk', account_id='default', actor='user'):
+def clear_real_send_emergency_stop(db, *, platform='dingtalk', account_id=None, actor='user'):
+    account_id = _resolve_acct(db, account_id)
     if _is_ro(db):
         return {'ok': False, 'error_code': 'db_read_only', 'error': '数据库只读保护状态'}
+    if _registry_global_stop(db).get('active'):
+        return {'ok': False, 'error_code': 'global_emergency_stop_active', 'error': '全局紧急停止仍处于激活状态，请先在全局安全控制中解除'}
     install_phase5_tables(db)
     return save_real_send_policy(
         db,
@@ -509,7 +553,8 @@ def clear_real_send_emergency_stop(db, *, platform='dingtalk', account_id='defau
     )
 
 
-def _validate_trigger_events_strict(db, room_id, trigger_event_ids, *, person_id=None, platform='dingtalk', account_id='default'):
+def _validate_trigger_events_strict(db, room_id, trigger_event_ids, *, person_id=None, platform='dingtalk', account_id=None):
+    account_id = _resolve_acct(db, account_id)
     """P0-01 (Build 4033 · S01-S04): Strictly validate EVERY trigger_event_id:
       - S01: Event MUST exist in canonical `context_events` (non-quarantined, non-deleted);
       - S02: Event's room, platform, and account_id MUST match target;
@@ -522,7 +567,7 @@ def _validate_trigger_events_strict(db, room_id, trigger_event_ids, *, person_id
     for eid in eids:
         row = db.execute(
             """SELECT e.id, e.room, e.direction, e.author,
-                      coalesce(c.platform,'dingtalk'), coalesce(c.account_id,'default'),
+                      coalesce(c.platform,'dingtalk'), coalesce(c.account_id,''),
                       coalesce(i.sender_type,''), coalesce(l.person_id, i.person)
                FROM context_events e
                JOIN conversations c ON c.id=e.room
@@ -536,7 +581,7 @@ def _validate_trigger_events_strict(db, room_id, trigger_event_ids, *, person_id
         ev_room = int(row[1])
         ev_dir = str(row[2] or '')
         ev_plat = str(row[4] or 'dingtalk')
-        ev_acct = str(row[5] or 'default')
+        ev_acct = str(row[5] or '')
         ev_stype = str(row[6] or '')
         ev_pid = int(row[7]) if row[7] is not None else None
         if ev_plat != str(platform) or ev_acct != str(account_id):
@@ -560,7 +605,7 @@ def create_manual_confirmation(
     draft_id='', draft_version='', context_version='', batch_id='',
     send_intent=None, is_ai_reply=False, bound_window_number=0, bound_dingtalk_pid=0,
     mode='manual_confirmed', ttl_sec=120.0,
-    platform='dingtalk', account_id='default', actor='user', now_ts=None,
+    platform='dingtalk', account_id=None, actor='user', now_ts=None,
 ):
     if mode not in ('manual_confirmed', 'single_test'):
         return {'ok': False, 'error_code': 'invalid_mode', 'error': '人工确认不接受自动发送模式'}
@@ -571,8 +616,9 @@ def _issue_send_token(
     db, *, room_id, body, person_id=None, trigger_event_ids=None, decision_id=None,
     draft_id='', draft_version='', context_version='', batch_id='',
     send_intent=None, is_ai_reply=False, bound_window_number=0, bound_dingtalk_pid=0,
-    mode, ttl_sec=120.0, platform='dingtalk', account_id='default', actor, now_ts=None,
+    mode, ttl_sec=120.0, platform='dingtalk', account_id=None, actor, now_ts=None,
 ):
+    account_id = _resolve_acct(db, account_id)
     """P0-02 & P0-06 (Build 4032): Create explicit single-use confirmation distinguishing:
       - `proactive_new`: records baseline room tail (max_event_id, max_position, max_message_key);
       - `reply_to_message`: REQUIRES non-empty `trigger_event_ids` (and `decision_id` if `is_ai_reply=True`)."""
@@ -610,7 +656,7 @@ def _issue_send_token(
         return {'ok': False, 'error_code': 'room_not_found', 'error': f'目标会话 #{rid} 不存在'}
     if str(c_row[4]) in ('conflict', 'unconfirmed'):
         return {'ok': False, 'error_code': 'room_identity_unconfirmed', 'error': '目标会话存在同名冲突或身份未确认，禁止创建真实发送确认'}
-    if str(c_row[2] or 'dingtalk') != str(platform) or str(c_row[3] or 'default') != str(account_id):
+    if str(c_row[2] or 'dingtalk') != str(platform) or str(c_row[3] or '') != str(account_id):
         return {'ok': False, 'error_code': 'room_platform_account_mismatch', 'error': '目标会话所属平台或账号与当前确认不一致，禁止创建确认'}
     rk = str(c_row[1] or 'unknown')
 
@@ -731,7 +777,8 @@ def cancel_confirmation(db, confirmation_id, reason='用户主动取消确认'):
     return {'ok': c == 1, 'cancelled': c == 1, 'confirmation': get_confirmation(db, confirmation_id)}
 
 
-def _check_homonymous_ambiguity(db, room_id, person_id=None, platform='dingtalk', account_id='default'):
+def _check_homonymous_ambiguity(db, room_id, person_id=None, platform='dingtalk', account_id=None):
+    account_id = _resolve_acct(db, account_id)
     c_row = db.execute(
         "SELECT id, title, kind, coalesce(identity_status,'confirmed') FROM conversations WHERE id=?",
         (int(room_id),),
@@ -1004,8 +1051,9 @@ def execute_confirmed_real_send(
     trigger_event_ids=None, decision_id=None, require_decision=False, send_intent=None,
     adapter=None, task_id=None, before_submit_hook=None, after_prepare_hook=None,
     simulate_receipt_write_error=False,
-    platform='dingtalk', account_id='default', actor='user', now_ts=None,
+    platform='dingtalk', account_id=None, actor='user', now_ts=None,
 ):
+    account_id = _resolve_acct(db, account_id)
     """P0-01..P0-05 (Build 4032): Two-Phase Durable State Machine:
       1. Validate target (window/PID/account/input empty) -> persist `PREPARING` (atomic pre-check)
       2. `prepare_message()` (targeted AX write + readback hash verification) -> persist `PREPARED`
@@ -1396,7 +1444,8 @@ def reconcile_outcome_unknown(db, receipt_id, *, body=None, actor='reconciler'):
     return {'ok': True, 'changed': True, 'prev_status': cur_st, 'new_status': new_st, 'matched_self_event_id': matched_eid, 'note_zh': note}
 
 
-def get_real_send_management_status(db, *, platform='dingtalk', account_id='default', now_ts=None):
+def get_real_send_management_status(db, *, platform='dingtalk', account_id=None, now_ts=None):
+    account_id = _resolve_acct(db, account_id)
     ts = float(now_ts if now_ts is not None else time.time())
     if not _is_ro(db):
         install_phase5_tables(db)
@@ -1499,18 +1548,12 @@ def _open_db(path, ro=False):
     if not p.exists():
         print(json.dumps({'ok': False, 'error_code': 'db_missing', 'error': f'数据库不存在：{p}'}, ensure_ascii=False))
         sys.exit(2)
-    if ro:
-        c = sqlite3.connect(f'file:{p}?mode=ro', uri=True, timeout=5.0)
-        c.execute('PRAGMA query_only=ON')
-        return c
-    c = sqlite3.connect(str(p), timeout=10.0)
-    c.execute('PRAGMA busy_timeout=10000')
-    return c
+    return config.open_unified_db(p, readonly=ro, timeout=(5.0 if ro else 10.0))
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description='信笺助手 4.0 Build 4034 受控真实发送管理器')
-    ap.add_argument('--db', default=str(config.db_path()))
+    ap.add_argument('--db', default=None)
     ap.add_argument('--ro', action='store_true')
     sub = ap.add_subparsers(dest='cmd', required=True)
 
@@ -1558,7 +1601,7 @@ def main(argv=None):
         elif args.cmd == 'inspect-live':
             ad = DSA.DingTalkReadOnlyAdapter(db=con)
             hom = _check_homonymous_ambiguity(con, args.room_id)
-            vt = ad.validate_target({'room_id': args.room_id, 'account_id': 'default'}) if hom.get('ok') else hom
+            vt = ad.validate_target({'room_id': args.room_id, 'account_id': _resolve_acct(con)}) if hom.get('ok') else hom
             out = {'ok': bool(vt.get('ok')), 'validation': vt, 'capabilities': ad.inspect_capabilities()}
         elif args.cmd == 'set-config':
             out = save_real_send_policy(con, json.loads(args.json))
@@ -1593,7 +1636,7 @@ def main(argv=None):
         elif args.cmd == 'reconfirm-account':
             import background_sync as BGS
             rec = BGS.confirm_account_binding(
-                con, account_id='default', self_label=args.self_label,
+                con, account_id=_resolve_acct(con), self_label=args.self_label,
                 dingtalk_pid=(args.dingtalk_pid if args.dingtalk_pid > 0 else None),
                 source='user_reconfirmed_binding', expires_after_sec=7 * 86400.0,
             )

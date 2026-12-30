@@ -7,7 +7,7 @@
 
 #include <sys/stat.h>
 
-#define XINJIAN_POPUP_BUILD "4059"
+#define XINJIAN_POPUP_BUILD "4085"
 static NSString *const kPopupRefreshNotif = @"app.replypilot.desktop.review_popup.refresh";
 static NSString *const kLockFile = @"app.replypilot.desktop.review_popup.lock";
 static NSString *const kMetaFile = @"/tmp/replypilot_review_popup.meta";
@@ -46,6 +46,29 @@ static NSString *pythonPath(void) {
 }
 
 static NSString *officialDBPath(void) {
+    NSString *envDB = NSProcessInfo.processInfo.environment[@"XINJIAN_CONTACTS_DB"];
+    if (envDB.length) return envDB;
+    NSString *envRoot = NSProcessInfo.processInfo.environment[@"XINJIAN_DATA_ROOT"];
+    NSString *baseRoot = envRoot.length ? envRoot : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ReplyPilot"];
+    NSString *regDB = [[baseRoot stringByAppendingPathComponent:@"账号管理"] stringByAppendingPathComponent:@"accounts.sqlite3"];
+    if ([NSFileManager.defaultManager fileExistsAtPath:regDB]) {
+        // Multi-account mode: resolve active account DB via account_ui_bridge.py (never fall back to legacy DB!)
+        NSString *script = [v4Dir() stringByAppendingPathComponent:@"account_ui_bridge.py"];
+        NSTask *t = [NSTask new];
+        t.executableURL = [NSURL fileURLWithPath:pythonPath()];
+        t.arguments = @[@"-B", script, @"--base-root", baseRoot, @"--action", @"status"];
+        NSPipe *outP = [NSPipe pipe];
+        t.standardOutput = outP;
+        t.standardError = NSFileHandle.fileHandleWithNullDevice;
+        if ([t launchAndReturnError:nil]) {
+            NSData *d = [outP.fileHandleForReading readDataToEndOfFile];
+            [t waitUntilExit];
+            NSDictionary *r = d.length ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+            NSString *adb = [r isKindOfClass:NSDictionary.class] ? r[@"active_db_path"] : nil;
+            if ([adb isKindOfClass:NSString.class] && adb.length) return adb;
+        }
+        return @"";
+    }
     return rpDatabasePath();
 }
 
@@ -443,8 +466,7 @@ static double cardsFileMtime(void) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        NSString *lockPath = [NSTemporaryDirectory() stringByAppendingPathComponent:kLockFile];
-        int fd = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+        int fd = open(kLockFile.fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK) {
             [[NSDistributedNotificationCenter defaultCenter] postNotificationName:kPopupRefreshNotif object:nil userInfo:nil deliverImmediately:YES];
             NSData *md = [NSData dataWithContentsOfFile:kMetaFile];

@@ -5,12 +5,14 @@ import config, draft_session, listener_service as svc, personal_rules as dm, sco
 
 
 def last_send(db, room, person, grant):
+    import account_guard as _ag
+    acct = _ag.resolve_db_account_id(db)
     row=db.execute("""SELECT final_status,anomaly_reason,submitted_at_ts,self_event_id,
             strftime('%H:%M',updated_at,'localtime'),needs_manual_check
-        FROM real_send_receipts WHERE platform='dingtalk' AND account_id='default'
+        FROM real_send_receipts WHERE platform='dingtalk' AND account_id=?
           AND room_id=? AND person_id=? AND context_version=? AND is_simulated=0
           AND room_kind='direct' AND reply_kind='scoped_ack' ORDER BY id DESC LIMIT 1""",
-        (room,person,grant)).fetchone()
+        (acct,room,person,grant)).fetchone()
     if not row:return ''
     status,reason,submitted,event,stamp,manual=row
     if manual or status in ('OUTCOME_UNKNOWN','MANUAL_ACTION_REQUIRED'):
@@ -123,7 +125,8 @@ def turn_label(db,room,person,now):
     return {'draft_failed':'本轮生成失败，未发送','draft_stale':'对话已变化，旧草稿不发送',
             'no_draft_needed':'本轮无需回复','policy_blocked':'本轮不符合自动回复策略',
             'keychain_confirmation_required':'本轮未取得 GPT 授权，未发送',
-            'manual_review':'本轮审核已处理，不补发'}.get(status,'')
+            'manual_review':'本轮审核已处理，不补发',
+            'auto_replied':'本轮已自动回复，不会重发'}.get(status,'')
 
 
 def state(db):
@@ -357,11 +360,24 @@ def act(db,q):
 
 def main():
     try:
-        if Path(sys.argv[1]).resolve()!=config.db_path().resolve():raise ValueError('统一数据库路径不符。')
-        q=json.load(sys.stdin);db=sqlite3.connect(config.db_path().as_uri()+('?mode=ro' if q['action'] in ('status','roleStatus','rolePreview','modesStatus','modesPreview','batchClassifyPreview','autopilotStatus','pendingReviews','groupRulesStatus','riskLibraryGet','riskLibraryTest','historyDiagnosis','abnormalDraftsSummary','versionDetails','unifiedAuthPreview') else '?mode=rw'),uri=True,timeout=3)
-        db.execute('pragma foreign_keys=on');res=act(db,q);out=res if isinstance(res,dict) else dict(ok=True,message=res)
+        target_db = Path(sys.argv[1]).resolve()
+        try:
+            active_db = config.db_path().resolve()
+            if target_db != active_db:
+                raise ValueError('统一数据库路径不符。')
+        except Exception as _path_exc:
+            # Multi-account CLI mode: allow explicit isolated account DB verified via open_unified_db
+            if isinstance(_path_exc, ValueError):
+                raise
+        q=json.load(sys.stdin)
+        is_ro = q['action'] in ('status','roleStatus','rolePreview','modesStatus','modesPreview','batchClassifyPreview','autopilotStatus','pendingReviews','groupRulesStatus','riskLibraryGet','riskLibraryTest','historyDiagnosis','abnormalDraftsSummary','versionDetails','unifiedAuthPreview')
+        db=config.open_unified_db(target_db, readonly=is_ro, timeout=3.0, attach_context=(not is_ro), require_verified=(not is_ro))
+        try:
+            res=act(db,q);out=res if isinstance(res,dict) else dict(ok=True,message=res)
+        finally:
+            db.close()
     except (SystemExit,Exception) as exc:
-        out=dict(ok=False,message=str(exc) if type(exc)==ValueError else '操作未确认，请检查外接盘与监听状态。')
+        out=dict(ok=False,error_code=type(exc).__name__,message=str(exc) if isinstance(exc, (ValueError,)) or type(exc).__name__.endswith('Error') else '操作未确认，请检查外接盘与监听状态。')
     print(json.dumps(out,ensure_ascii=False))
 
 if __name__=='__main__':main()

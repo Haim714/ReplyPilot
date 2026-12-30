@@ -54,6 +54,11 @@ def is_active_auto(db, room):
     return bool(r and r['mode'] in ('at_auto', 'all_auto') and r.get('grant_id'))
 
 
+def _db_acct(db):
+    import account_guard as _ag
+    return _ag.resolve_db_account_id(db)
+
+
 def active_group_scopes(db):
     """Return active group model scopes [(room, 0, grant_id, epoch, UNTIL_REVOKED), ...] for draft_session."""
     if not _exists(db, 'group_auto_rules') or not _exists(db, 'inbox_draft_consent') or not _exists(db, 'inbox_group_grants'):
@@ -66,13 +71,14 @@ def active_group_scopes(db):
     if not c:
         return []
     epoch = c[0]
+    aid = _db_acct(db)
     rows = db.execute(
         """SELECT g.room, g.grant_id, g.mode FROM group_auto_rules g
            JOIN conversations cv ON cv.id=g.room AND cv.kind='group' AND cv.platform='dingtalk'
-             AND cv.account_id='default' AND cv.identity_status IN ('confirmed','inferred')
+             AND cv.account_id=? AND cv.identity_status IN ('confirmed','inferred')
            JOIN inbox_group_grants ig ON ig.room=g.room AND ig.epoch=?
            WHERE g.mode IN ('at_auto','all_auto','draft')""",
-        (epoch,),
+        (aid, epoch),
     ).fetchall()
     out = []
     for rid, gid, mode in rows:
@@ -122,8 +128,10 @@ def self_aliases(db):
             _hl.sha256('我'.encode('utf-8')).hexdigest()[:16],
             _hl.sha256('本人'.encode('utf-8')).hexdigest()[:16],
         }
+        aid = _db_acct(db)
         for (ctitle,) in db.execute(
-            "SELECT title FROM conversations WHERE platform='dingtalk' AND account_id='default' AND (title LIKE '我（%)' OR title LIKE '我（%）' OR title LIKE '我(%)')"
+            "SELECT title FROM conversations WHERE platform='dingtalk' AND account_id=? AND (title LIKE '我（%)' OR title LIKE '我（%）' OR title LIKE '我(%)')",
+            (aid,),
         ).fetchall():
             _m = re.match(r'^我[（(]([^）)]{1,24})[）)]$', str(ctitle or '').strip())
             if _m:
@@ -164,12 +172,13 @@ def is_addressed_to_self(db, room, ids):
 
     directed_eids = set()
     if _exists(db, 'message_relations'):
+        aid = _db_acct(db)
         rows = db.execute(
             f"""SELECT m.event_id, p.kind, m.confidence FROM message_relations m
-                LEFT JOIN people p ON p.id=m.target_person_id AND p.platform='dingtalk' AND p.account_id='default'
+                LEFT JOIN people p ON p.id=m.target_person_id AND p.platform='dingtalk' AND p.account_id=?
                 WHERE m.room=? AND m.active=1 AND m.event_id IN ({q})
                   AND m.relation_type IN ('mention','at_mention','quote','reply_to','quote_reply')""",
-            (int(room), *ids),
+            (aid, int(room), *ids),
         ).fetchall()
         for eid, pkind, conf in rows:
             if pkind == 'self' and (conf or 0) >= 0.75:
@@ -251,10 +260,88 @@ def verified_group_speaker(db, room, ids, person, mode):
     return False
 
 
-_SIDEBAR_TAG_RE = re.compile(r'^(?:\[(?:有人@我|@我|有新消息|草稿)\]\s*)+')
+_SIDEBAR_TAG_RE = re.compile(
+    r'^(?:\[(?:有人@我|@我|有新消息|草稿|未读|已读|特别关注|置顶|消息免打扰|\d+\s*条(?:未读)?)\]\s*)+'
+)
+_ZERO_WIDTH_WS_RE = re.compile(r'[\s\u200b\u200c\u200d\ufeff]+')
+_LAST_MENTION_DIAG = None
 
 
-def resolve_native_group_mentions(db, room, room_title, new_other_events, *, sidebar_preview=None, pid=0):
+def last_mention_diag():
+    return dict(_LAST_MENTION_DIAG) if isinstance(_LAST_MENTION_DIAG, dict) else None
+
+
+def _record_mention_diag(**kwargs):
+    global _LAST_MENTION_DIAG
+    d = {'ts': round(time.time(), 3)}
+    d.update(kwargs)
+    _LAST_MENTION_DIAG = d
+    return d
+
+
+def _strip_matched_at_tokens(rest, matched_pairs):
+    """Remove only the verified self `@alias` prefixes from `rest`, supporting BOTH
+    `@alias text` (with space) and `@aliastext` (without space), while never swallowing
+    body text or hiding an `@other` mention."""
+    out = str(rest or '')
+    for tok, al in matched_pairs:
+        if tok == al:
+            out = out.replace('@' + tok, '', 1)
+        elif tok.startswith(al):
+            out = out.replace('@' + al, '', 1)
+        else:
+            out = out.replace('@' + tok, '', 1)
+    return _ZERO_WIDTH_WS_RE.sub('', out)
+
+
+def _body_matches_preview(body_clean, rest_clean):
+    if body_clean == rest_clean:
+        return True
+    rest_trim = rest_clean.rstrip('…. ')
+    if body_clean and rest_trim:
+        if body_clean == rest_trim:
+            return True
+        min_len = min(4, len(body_clean), len(rest_trim))
+        if len(rest_trim) >= min_len and (
+            body_clean.startswith(rest_trim) or rest_trim.startswith(body_clean)
+        ):
+            return True
+    return False
+
+
+def _speaker_name_set(db, room, aid):
+    has_cp = _exists(db, 'contact_profiles')
+    if has_cp:
+        sp_rows = db.execute(
+            """SELECT coalesce(i.label,''), coalesce(i.display_name,''),
+                      coalesce(p.display_name,''), coalesce(p.name,''),
+                      coalesce(cp.remark_name,'')
+               FROM identities i
+               LEFT JOIN identity_links l ON l.identity_id=i.id
+               LEFT JOIN people p ON p.id=coalesce(l.person_id, i.person)
+               LEFT JOIN contact_profiles cp ON cp.person_id=p.id
+               WHERE i.room=? AND i.id=? AND i.sender_type='human' AND coalesce(i.auto_link_blocked,0)=0""",
+            (int(room), int(aid)),
+        ).fetchone()
+    else:
+        sp_rows = db.execute(
+            """SELECT coalesce(i.label,''), coalesce(i.display_name,''),
+                      coalesce(p.display_name,''), coalesce(p.name,'')
+               FROM identities i
+               LEFT JOIN identity_links l ON l.identity_id=i.id
+               LEFT JOIN people p ON p.id=coalesce(l.person_id, i.person)
+               WHERE i.room=? AND i.id=? AND i.sender_type='human' AND coalesce(i.auto_link_blocked,0)=0""",
+            (int(room), int(aid)),
+        ).fetchone()
+    if not sp_rows:
+        return set()
+    return {str(x).strip() for x in sp_rows if str(x or '').strip()}
+
+
+def resolve_native_group_mentions(
+    db, room, room_title, new_other_events, *,
+    sidebar_preview=None, pid=0, retry_delays=(0.0, 0.35, 0.55), scan_fn=None,
+):
     """Bridge Native Cocoa DingTalk's `U+FFFC` (NSTextAttachment) @mention chips in group bubbles
     using the exact plain-text sidebar preview from `native_sidebar --scan` (same window/PID).
     Records a protected `source='native_sidebar'` row in `message_relations` ONLY when:
@@ -263,6 +350,9 @@ def resolve_native_group_mentions(db, room, room_title, new_other_events, *, sid
       3) sidebar `speaker:` prefix matches the event's verified human speaker,
       4) `@token` matches `self_aliases(db)` with NO `@all`/`@所有人` and NO `@other`,
       5) non-@ body text matches (exact or truncated-preview prefix).
+    When `sidebar_preview is None` (live scan), retries briefly (`retry_delays`) to tolerate
+    DingTalk updating the open `AXTable` bubble slightly before the sidebar `AXList` preview,
+    while immediately breaking without sleeping on definitive `@all` / `@other` non-self mentions.
     NEVER mutates `events.body` (preserving 100% native AX alignment!)."""
     if not new_other_events or not room or not room_title:
         return 0
@@ -272,53 +362,22 @@ def resolve_native_group_mentions(db, room, room_title, new_other_events, *, sid
     if not _exists(db, 'message_relations'):
         return 0
 
-    preview = sidebar_preview
-    if preview is None:
-        try:
-            import native_multiroom as nmr
-            scan = nmr.scan_sidebar(max_rows=60, expected_pid=int(pid or 0))
-            if not isinstance(scan, dict) or not scan.get('ok'):
-                return 0
-            hits = [r for r in (scan.get('rows') or []) if str(r.get('title') or '').strip() == str(room_title).strip()]
-            if len(hits) != 1:
-                return 0
-            preview = str(hits[0].get('preview') or '')
-        except Exception:
-            return 0
-    pv = _SIDEBAR_TAG_RE.sub('', str(preview or '').strip()).strip()
-    if not pv or '@' not in pv:
-        return 0
-    # Split "speaker: rest" (supports both ASCII ':' and CJK '：')
-    sep_idx = -1
-    for ch in (':', '：'):
-        idx = pv.find(ch)
-        if idx > 0 and (sep_idx < 0 or idx < sep_idx):
-            sep_idx = idx
-    if sep_idx <= 0:
-        return 0
-    sp_prefix = pv[:sep_idx].strip()
-    rest = pv[sep_idx + 1:].strip()
-    if not sp_prefix or not rest:
-        return 0
-    # Strictly reject @all / @所有人 / @everyone!
-    if MENTION_ALL_RE.search(rest):
-        return 0
-    tokens = AT_TOKEN_RE.findall(rest)
-    if not tokens:
-        return 0
     aliases = self_aliases(db)
     if not aliases:
+        _record_mention_diag(room_id=int(room), matched=0, attempts=0, reason='no_self_aliases')
         return 0
-    # ALL @tokens in this preview must match self (never trigger when @other is present!)
-    matched_alias = ''
-    for tok in tokens:
-        hit_al = next((al for al in aliases if tok == al or al in tok or tok in al), None)
-        if not hit_al:
-            return 0
-        if not matched_alias:
-            matched_alias = hit_al
-    # Strip @tokens from rest and compare with body stripped of \ufffc
-    rest_clean = re.sub(r'\s+', '', AT_TOKEN_RE.sub('', rest))
+
+    # Pre-resolve speaker name sets and cleaned bodies once
+    cand_meta = []
+    for eid, aid, body in reversed(cand_events):
+        sp_names = _speaker_name_set(db, room, aid)
+        if not sp_names:
+            continue
+        body_clean = _ZERO_WIDTH_WS_RE.sub('', body.replace('\ufffc', ''))
+        cand_meta.append((eid, aid, sp_names, body_clean))
+    if not cand_meta:
+        _record_mention_diag(room_id=int(room), matched=0, attempts=0, reason='no_verified_speaker')
+        return 0
 
     # Resolve self person & identity for message_relations
     self_p = db.execute(
@@ -331,47 +390,143 @@ def resolve_native_group_mentions(db, room, room_title, new_other_events, *, sid
     ).fetchone()
     self_aid = int(self_i[0]) if self_i else None
 
-    # Match latest candidate event first (sidebar preview reflects the latest message in the group)
-    written = 0
-    for eid, aid, body in reversed(cand_events):
-        sp_rows = db.execute(
-            """SELECT coalesce(i.label,''), coalesce(i.display_name,''),
-                      coalesce(p.display_name,''), coalesce(p.name,'')
-               FROM identities i
-               LEFT JOIN identity_links l ON l.identity_id=i.id
-               LEFT JOIN people p ON p.id=coalesce(l.person_id, i.person)
-               WHERE i.room=? AND i.id=? AND i.sender_type='human' AND coalesce(i.auto_link_blocked,0)=0""",
-            (int(room), aid),
-        ).fetchone()
-        if not sp_rows:
-            continue
-        sp_names = {str(x).strip() for x in sp_rows if str(x or '').strip()}
-        if sp_prefix not in sp_names:
-            continue
-        body_clean = re.sub(r'\s+', '', body.replace('\ufffc', ''))
-        if body_clean == rest_clean:
-            text_ok = True
-        elif body_clean and rest_clean:
-            min_len = min(4, len(body_clean), len(rest_clean))
-            text_ok = len(rest_clean) >= min_len and (
-                body_clean.startswith(rest_clean) or rest_clean.startswith(body_clean)
-            )
+    delays = (0.0,) if sidebar_preview is not None else (tuple(retry_delays) or (0.0,))
+    last_reason = 'no_match'
+    last_scan_ok = True if sidebar_preview is not None else False
+    last_scan_reason = ''
+    attempts = 0
+
+    for delay in delays:
+        if delay and float(delay) > 0:
+            time.sleep(float(delay))
+        attempts += 1
+
+        if sidebar_preview is not None:
+            preview = sidebar_preview
+            last_scan_ok = True
         else:
-            text_ok = False
-        if not text_ok:
+            try:
+                if scan_fn is not None:
+                    scan = scan_fn(max_rows=60, expected_pid=int(pid or 0), expected_room_title=str(room_title or ''))
+                else:
+                    import native_multiroom as nmr
+                    scan = nmr.scan_sidebar(max_rows=60, expected_pid=int(pid or 0), expected_room_title=str(room_title or ''))
+            except TypeError:
+                try:
+                    scan = scan_fn(max_rows=60, expected_pid=int(pid or 0))
+                except Exception as exc:
+                    last_scan_ok = False
+                    last_scan_reason = 'scan_exc:' + type(exc).__name__
+                    last_reason = last_scan_reason
+                    continue
+            except Exception as exc:
+                last_scan_ok = False
+                last_scan_reason = 'scan_exc:' + type(exc).__name__
+                last_reason = last_scan_reason
+                continue
+            if not isinstance(scan, dict) or not scan.get('ok'):
+                last_scan_ok = False
+                last_scan_reason = str((scan or {}).get('reason') or 'scan_failed') if isinstance(scan, dict) else 'scan_invalid'
+                last_reason = last_scan_reason
+                continue
+            last_scan_ok = True
+            last_scan_reason = ''
+            hits = [r for r in (scan.get('rows') or []) if str(r.get('title') or '').strip() == str(room_title).strip()]
+            if len(hits) != 1:
+                last_reason = 'room_title_not_unique' if len(hits) > 1 else 'room_not_in_sidebar'
+                continue
+            preview = str(hits[0].get('preview') or '')
+
+        pv = _SIDEBAR_TAG_RE.sub('', str(preview or '').strip()).strip()
+        if not pv or '@' not in pv:
+            last_reason = 'preview_no_at_yet'
             continue
-        with db:
-            db.execute(
-                """INSERT OR REPLACE INTO message_relations(
-                    event_id, room, relation_type, target_event_id, target_person_id,
-                    target_identity_id, target_name, evidence, confidence, source, active,
-                    invalidated_at, invalidated_reason
-                ) VALUES(?,?,'mention',NULL,?,?,?,'native_sidebar_at_self',0.98,'native_sidebar',1,NULL,NULL)""",
-                (eid, int(room), self_pid, self_aid, matched_alias),
+        sep_idx = -1
+        for ch in (':', '：'):
+            idx = pv.find(ch)
+            if idx > 0 and (sep_idx < 0 or idx < sep_idx):
+                sep_idx = idx
+        if sep_idx <= 0:
+            last_reason = 'preview_no_speaker_colon'
+            continue
+        sp_prefix = pv[:sep_idx].strip()
+        rest = pv[sep_idx + 1:].strip()
+        if not sp_prefix or not rest:
+            last_reason = 'preview_empty_parts'
+            continue
+
+        # Check if sidebar already reflects our speaker + body with a definitive non-self @mention (@all / @other)
+        speaker_cands = [cm for cm in cand_meta if sp_prefix in cm[2]]
+        if not speaker_cands:
+            last_reason = 'preview_speaker_lag_or_mismatch'
+            continue
+
+        if MENTION_ALL_RE.search(rest):
+            last_reason = 'mention_all_rejected'
+            _record_mention_diag(
+                room_id=int(room), matched=0, attempts=attempts,
+                scan_ok=last_scan_ok, scan_reason=last_scan_reason, reason=last_reason,
             )
-        written += 1
-        break
-    return written
+            return 0
+
+        tokens = AT_TOKEN_RE.findall(rest)
+        if not tokens:
+            last_reason = 'preview_no_at_tokens'
+            continue
+
+        matched_pairs = []
+        all_tokens_self = True
+        for tok in tokens:
+            hit_al = next((al for al in sorted(aliases, key=len, reverse=True) if tok == al or tok.startswith(al) or al in tok or tok in al), None)
+            if not hit_al:
+                all_tokens_self = False
+                break
+            matched_pairs.append((tok, hit_al))
+
+        if not all_tokens_self:
+            # Check if the non-self preview ALREADY matches this candidate's body (definitive @other -> stop retrying!)
+            other_rest_clean = _ZERO_WIDTH_WS_RE.sub('', AT_TOKEN_RE.sub('', rest))
+            if any(_body_matches_preview(bc, other_rest_clean) for _, _, _, bc in speaker_cands):
+                last_reason = 'mention_other_rejected'
+                _record_mention_diag(
+                    room_id=int(room), matched=0, attempts=attempts,
+                    scan_ok=last_scan_ok, scan_reason=last_scan_reason, reason=last_reason,
+                )
+                return 0
+            last_reason = 'preview_other_at_lag'
+            continue
+
+        matched_alias = matched_pairs[0][1]
+        rest_clean = _strip_matched_at_tokens(rest, matched_pairs)
+
+        written = 0
+        for eid, aid, sp_names, body_clean in speaker_cands:
+            if not _body_matches_preview(body_clean, rest_clean):
+                continue
+            with db:
+                db.execute(
+                    """INSERT OR REPLACE INTO message_relations(
+                        event_id, room, relation_type, target_event_id, target_person_id,
+                        target_identity_id, target_name, evidence, confidence, source, active,
+                        invalidated_at, invalidated_reason
+                    ) VALUES(?,?,'mention',NULL,?,?,?,'native_sidebar_at_self',0.98,'native_sidebar',1,NULL,NULL)""",
+                    (eid, int(room), self_pid, self_aid, matched_alias),
+                )
+            written += 1
+            break
+        if written:
+            _record_mention_diag(
+                room_id=int(room), matched=written, attempts=attempts,
+                scan_ok=last_scan_ok, scan_reason='', reason='matched',
+            )
+            return written
+        last_reason = 'preview_body_lag_or_mismatch'
+
+    _record_mention_diag(
+        room_id=int(room), matched=0, attempts=attempts,
+        scan_ok=last_scan_ok, scan_reason=last_scan_reason, reason=last_reason,
+    )
+    return 0
 
 
 def save_group_rule(db, room, mode, *, style='natural', gap=8, actor='user'):
@@ -386,9 +541,10 @@ def save_group_rule(db, room, mode, *, style='natural', gap=8, actor='user'):
     if gap not in dm.GAPS:
         gap = 8
     rid = int(room)
+    aid = _db_acct(db)
     c = db.execute(
-        "SELECT id, title, kind, coalesce(identity_status,'confirmed') FROM conversations WHERE id=? AND platform='dingtalk' AND account_id='default'",
-        (rid,),
+        "SELECT id, title, kind, coalesce(identity_status,'confirmed') FROM conversations WHERE id=? AND platform='dingtalk' AND account_id=?",
+        (rid, aid),
     ).fetchone()
     if not c or c[2] != 'group':
         raise ValueError('目标会话不是有效的钉钉群聊')
@@ -471,8 +627,10 @@ def save_group_rule(db, room, mode, *, style='natural', gap=8, actor='user'):
 def group_status_map(db):
     """Return {room_id_str: {mode, mode_zh, plain_status, grant_active}} for all DingTalk group chats."""
     out = {}
+    aid = _db_acct(db)
     rows = db.execute(
-        "SELECT id, title, coalesce(identity_status,'confirmed') FROM conversations WHERE kind='group' AND platform='dingtalk' AND account_id='default' ORDER BY id"
+        "SELECT id, title, coalesce(identity_status,'confirmed') FROM conversations WHERE kind='group' AND platform='dingtalk' AND account_id=? ORDER BY id",
+        (aid,),
     ).fetchall()
     for rid, title, idst in rows:
         r = get(db, rid)

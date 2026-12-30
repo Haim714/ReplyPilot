@@ -2,16 +2,7 @@
 // Local read-only assembly via v4/ai_context.py (ZERO external AI calls until user explicitly confirms).
 
 static NSString *aiContextScriptPath(void){
- NSString *env=NSProcessInfo.processInfo.environment[@"XINJIAN_V4_DIR"];
- if(env.length){
-  NSString *p=[env stringByAppendingPathComponent:@"ai_context.py"];
-  if([NSFileManager.defaultManager isReadableFileAtPath:p])return p;
-  // When XINJIAN_V4_DIR is explicitly set (e.g. failure testing), do NOT silently fall back to fixed path!
-  return p;
- }
- NSString *fixed=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ReplyPilot/v4/ai_context.py"];
- if([NSFileManager.defaultManager isReadableFileAtPath:fixed])return fixed;
- return [[NSBundle.mainBundle.bundlePath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"ai_context.py"];
+ return xjRuntimePath(@"ai_context.py");
 }
 
 static NSDictionary *runAIContextCLI(NSArray<NSString*> *subArgs){

@@ -2,11 +2,7 @@
 // Displays 4 distinct runtime states, 3 explicit sync modes, 1-click pause, and 9 per-room statuses.
 
 static NSString *autoSyncScriptPath(void){
- NSString *env=NSProcessInfo.processInfo.environment[@"XINJIAN_V4_DIR"];
- if(env.length)return [env stringByAppendingPathComponent:@"auto_sync.py"];
- NSString *fixed=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ReplyPilot/v4/auto_sync.py"];
- if([NSFileManager.defaultManager isReadableFileAtPath:fixed])return fixed;
- return [[NSBundle.mainBundle.bundlePath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"auto_sync.py"];
+ return xjRuntimePath(@"auto_sync.py");
 }
 
 static NSDictionary *runAutoSyncCLI(NSArray<NSString*> *subArgs){

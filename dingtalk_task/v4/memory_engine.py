@@ -15,8 +15,8 @@ Strict Safety & Architectural Invariants:
 - Prompt injection in chat text is treated strictly as untrusted data and NEVER modifies rules/prefs.
 - Transaction-safe DDL (NO `executescript()`).
 """
-import argparse
 from synthetic_examples import CARD_SAMPLE, mock_key
+import argparse
 import hashlib
 import json
 import os
@@ -37,7 +37,12 @@ import contacts as C
 
 MEMORY_SCHEMA_VERSION = '4.2.0'
 DEFAULT_PLATFORM = 'dingtalk'
-DEFAULT_ACCOUNT = 'default'
+DEFAULT_ACCOUNT = None
+
+
+def _me_acct(db, explicit=None):
+    import account_guard as _ag
+    return _ag.resolve_db_account_id(db, explicit, allow_legacy_default=False)
 
 PERSON_CATEGORIES = (
     '领导',
@@ -132,22 +137,23 @@ SYSTEM_NOTICE_RE = re.compile(
 )
 QUOTED_TEXT_RE = re.compile(r'^(?:「|『|>|引用\s+|\[引用\]|回复\s+[^\s：:]+[：:])')
 RECALL_RE = re.compile(r'(?:撤回了一条消息|已撤回|消息已被撤回)')
-RELATIVE_DATE_RE = re.compile(r'(今天下午|今天上午|今天|明天下午|明天上午|明天|后天|本周[一二三四五六日天]?|下周[一二三四五六日天]?|月底|周[一二三四五六日天])')
+RELATIVE_DATE_RE = re.compile(r'(今天下午|今天上午|今天|明天下午|明天上午|明天|后天|本周[一二三四五六日天]?|下周[一二三四五六日天]?|下礼拜[一二三四五六日天]?|这礼拜[一二三四五六日天]?|月底|周[一二三四五六日天])')
 
 # Extraction patterns
 QTY_RE = re.compile(r'(?:(?:按|要|需要|需求|改为|改成|调整为|确定|确认|订|采购|准备|做)\D{0,6})?(\d{1,6})\s*(份|套|台|件|箱|个|本|批|张)')
 PRICE_RE = re.compile(r'(?:单价|报价|价格|预算|底价|总额|总价|费用|金额)\D{0,6}(\d+(?:\.\d+)?)\s*(万元|万|元|块|RMB|CNY)', re.I)
 CANCEL_RE = re.compile(r'(?:取消(?:本次|这个|该)?(?:订单|项目|采购|合作|安排|需求)|旧版.{0,8}(?:取消|作废|不用发了)|(?:这个|该|本次|原)?(?:订单|项目|采购|合作|安排|需求).{0,6}(?:先取消|撤了吧|不做了|作废|暂不推进)|不用(?:发了|做了|准备了|推进了)|作废了)')
 COMPLETE_RE = re.compile(r'(?:已经(?:发给您|发你|发过去|完成|处理完|搞定|确认完毕|签完|付款|提交)|已完成|已搞定|已发您|已交付|签好了)')
-DEFER_RE = re.compile(r'(?:延期|推迟|顺延|改到|晚点再|暂缓)')
+DEFER_RE = re.compile(r'(?:延期|推迟|顺延|改到|晚点再|暂缓|先押一押|先放一放|回头等.{1,10}(?:再议|再说|再定))')
 PROJECT_EXPLICIT_RE = re.compile(r'([A-Za-z0-9]{1,8}项目|项目[A-Za-z0-9一二三四五甲乙丙丁]{1,6})')
 PROJECT_ZH_RE = re.compile(r'((?:采购|报价|研发|测试|客户|合同|交付|市场|财务|系统|平台)[\u4e00-\u9fff]{0,4}项目)')
 ROLE_INFO_RE = re.compile(r'(?:(?:我|对方|他|她|这边)(?:主要|专门|目前)?|(?:主要|专门|目前|这边))(?:负责|主管|对接|分管|跟进|牵头)([\u4e00-\u9fffA-Za-z0-9]{2,14}(?:工作|业务|采购|销售|财务|法务|技术|研发|项目|运维|客服)?)')
-BIZ_PREF_RE = re.compile(r'(?:希望|偏好|习惯|要求|需要|麻烦|最好|统一)(?:用|发|给|提供)?[\u4e00-\u9fffA-Za-z0-9]{0,12}(Excel|PDF|Word|表格|邮件|微信|钉钉|简洁|详细|含税|不含税|电子版|纸质版)', re.I)
-TABOO_RE = re.compile(r'(?:未经确认|没有确认|未审批|未核实|没批复前|切勿|严禁|不得|不要|千万别)(?:对外|私自|直接|往外)?(?:承诺|报价|透露|透|外发|确认|答应)[\u4e00-\u9fffA-Za-z0-9，,]{2,30}')
+BIZ_PREF_RE = re.compile(r'(?:(?:希望|偏好|习惯|要求|需要|麻烦|最好|统一|尽量)(?:用|发|给|提供)?[\u4e00-\u9fffA-Za-z0-9]{0,12}(Excel|PDF|Word|表格|邮件|微信|钉钉|简洁|详细|含税|不含税|电子版|纸质版)|(?:平时基本不看邮件|直接钉钉敲|直接微信联系|直接打电话|不太满意.{0,10}风格))', re.I)
+BILLING_TERM_RE = re.compile(r'(月结[一二三四五六七八九十\d]{1,4}天|账期[一二三四五六七八九十\d]{1,4}天|预付\d{1,3}%|货到付款|季度结算)')
+TABOO_RE = re.compile(r'(?:(?:未经确认|没有确认|未审批|未核实|没批复前|切勿|严禁|不得|不要|千万别)(?:对外|私自|直接|往外)?(?:承诺|报价|透露|透|外发|确认|答应)[\u4e00-\u9fffA-Za-z0-9，,]{2,30}|(?:最在意|最看重|最忌讳)[\u4e00-\u9fffA-Za-z0-9，,]{2,24})')
 SALUTATION_RE = re.compile(r'^(?:您好[，,\s]*)?([\u4e00-\u9fff]{1,2}(?:总|经理|主任|老师|工|哥|姐|老板|博士|主管|总监))(?=[，,、\s：:!！您你]|$)')
 
-PEER_REQUEST_RE = re.compile(r'(?:请|麻烦|帮忙|需要你|务必|能不能|能否|今天下午.{0,8}给|发我一下|发给我|把.{1,16}发我|发一份.{1,16}给我|给我新版|帮我核实|帮我看|尽快(?:给|发|确认|处理))')
+PEER_REQUEST_RE = re.compile(r'(?:请|麻烦|帮忙|需要你|务必|能不能|能否|今天下午.{0,8}给|发我一下|发给我|把.{1,16}发我|发一份.{1,16}给我|给我新版|帮我核实|帮我看|尽快(?:给|发|确认|处理)|碰个头.{0,12}过一下|对齐一下|拉个会)')
 SELF_CONFIRMED_COMMIT_RE = re.compile(r'(?:(?:好的|没问题|可以|收到)[，,。\s]*(?:我)?(?:今天|明天|明早|今晚|下午|上午|晚上|\d+点|稍后|马上|一定|保证).{0,14}(?:发你|发给您|给你|完成|提交|交付|确认|安排|处理|核实后发)|(?:^|[，,。\s])(?:我)?(?:今天|明天|明早|今晚|下午|上午|晚上|\d+[点:])\D{0,10}(?:前|之前|一定|保证)?(?:发你|发给您|给你发|发过去|提交|交付))')
 SELF_TENTATIVE_RE = re.compile(r'(?:尽量|争取|尽可能|看情况|先看看|我看看|我先问问|我问下|核实后再|确认后再|先查一下|待我核实|等.{1,6}确认)')
 WAITING_THIRD_PARTY_RE = re.compile(r'(?:问问|等|联系|问下|咨询)(采购|财务|法务|领导|老板|客户|供应商|技术|研发|仓库|同事)')
@@ -584,7 +590,7 @@ def _get_event_snapshot(db, event_id):
         """SELECT e.id, e.room, e.direction, coalesce(e.body,''), e.author,
                   coalesce(l.person_id, i.person), e.position, e.sent_at, e.time_source,
                   coalesce(i.sender_type,'unknown'), coalesce(i.label,''),
-                  coalesce(c.kind,'unknown'), coalesce(c.platform,'dingtalk'), coalesce(c.account_id,'default'),
+                  coalesce(c.kind,'unknown'), coalesce(c.platform,'dingtalk'), coalesce(c.account_id,''),
                   coalesce(c.title,'')
            FROM events e
            LEFT JOIN identities i ON i.id=e.author
@@ -603,7 +609,7 @@ def _get_event_snapshot(db, event_id):
         'position': r[6], 'sent_at': r[7], 'time_source': r[8],
         'sender_type': str(r[9] or 'unknown'), 'speaker_label': str(r[10] or ''),
         'room_kind': str(r[11] or 'unknown'), 'platform': str(r[12] or DEFAULT_PLATFORM),
-        'account_id': str(r[13] or DEFAULT_ACCOUNT), 'room_title': str(r[14] or ''),
+        'account_id': str(r[13] or ''), 'room_title': str(r[14] or ''),
         'in_context': bool(in_ctx), 'digest': dig,
     }
 
@@ -645,6 +651,7 @@ def has_private_internal_marker(text):
 
 def get_memory_preferences(db, person_id=None, platform=DEFAULT_PLATFORM, account_id=DEFAULT_ACCOUNT):
     install_memory_tables(db)
+    account_id = _me_acct(db, account_id)
     eff = dict(DEFAULT_MEMORY_PREFS)
     try:
         g_row = db.execute(
@@ -674,6 +681,7 @@ def get_memory_preferences(db, person_id=None, platform=DEFAULT_PLATFORM, accoun
 
 def save_memory_preferences(db, patch, scope_type='global', scope_id=0, platform=DEFAULT_PLATFORM, account_id=DEFAULT_ACCOUNT):
     install_memory_tables(db)
+    account_id = _me_acct(db, account_id)
     st = 'person' if scope_type == 'person' else 'global'
     sid = int(scope_id) if st == 'person' else 0
     cur = {}
@@ -754,6 +762,7 @@ def get_event_memory_marks(db, room_id=None, flag_type=None):
 # ── P0-02: Person Profile & Relationship Management ──
 
 def _get_self_org(db, platform=DEFAULT_PLATFORM, account_id=DEFAULT_ACCOUNT):
+    account_id = _me_acct(db, account_id)
     r = db.execute(
         """SELECT coalesce(cp.organization, p.organization, '')
            FROM people p
@@ -791,7 +800,7 @@ def sync_person_profile(db, person_id):
     if not prow:
         return None
     platform = prow[2] or DEFAULT_PLATFORM
-    account_id = prow[3] or DEFAULT_ACCOUNT
+    account_id = _me_acct(db, prow[3])
     org = prow[4] or ''
     rel_type = prow[5] or '未确认联系人'
     starred = int(prow[6] or 0)
@@ -1480,10 +1489,10 @@ def _extract_candidates_from_event(ev):
             'confidence': 0.75,
         })
 
-    # 5) Business preference (e.g. Excel版本 / PDF)
+    # 5) Business preference (e.g. Excel版本 / PDF / channel / style feedback)
     mbp = BIZ_PREF_RE.search(body)
     if mbp and direction == 'other' and not is_quoted:
-        pref_v = mbp.group(1).strip()
+        pref_v = (mbp.group(1) or mbp.group(0)).strip()
         mems.append({
             'memory_type': 'business_preference',
             'project_key': '',
@@ -1493,6 +1502,21 @@ def _extract_candidates_from_event(ev):
             'statement_origin': stmt_origin,
             'epistemic_kind': 'fact',
             'confidence': 0.76,
+        })
+
+    # 5b) Billing / Settlement terms (P1 #13: 月结三十天 / 账期 / 预付比例)
+    mbt = BILLING_TERM_RE.search(body)
+    if mbt and not is_quoted:
+        term_v = mbt.group(1).strip()
+        mems.append({
+            'memory_type': 'confirmed_fact' if not (is_question or is_guess or is_conditional) else 'pending_fact',
+            'project_key': proj,
+            'attribute_key': 'billing_term',
+            'value_norm': term_v,
+            'content': f"结算/账期约定：{term_v}（原文：{body[:50]}）",
+            'statement_origin': stmt_origin,
+            'epistemic_kind': epistemic,
+            'confidence': 0.80,
         })
 
     # 6) Risk & Taboo
@@ -1543,6 +1567,8 @@ def _extract_candidates_from_event(ev):
     if direction == 'other' and not is_quoted:
         if is_complete and not is_question:
             works.append({'action': 'complete', 'project_key': proj, 'title': f"{proj or '当前事项'}已确认完成", 'last_progress': body[:80]})
+        elif is_defer and not is_question:
+            works.append({'action': 'defer', 'project_key': proj, 'title': f"{proj or '当前事项'}暂缓/延期", 'last_progress': body[:80]})
         elif PEER_REQUEST_RE.search(body) or URGENT_FOLLOWUP_RE.search(body):
             # Peer request != Self commitment!
             kind = 'follow_up' if URGENT_FOLLOWUP_RE.search(body) else 'peer_request'
@@ -1852,6 +1878,18 @@ def extract_memories_from_events(db, room_id=None, event_ids=None, batch_limit=2
                 if ev['person_id'] is None or ev['sender_type'] == 'unknown':
                     stats['skipped_unverified'] += 1
                     continue
+                # P1 #10: Strictly isolate unknown/placeholder labels and auto-link-blocked identities
+                if str(ev.get('author_label') or '').strip() in ('身份未确认', '未知', '未知联系人'):
+                    stats['skipped_unverified'] += 1
+                    continue
+                if ev.get('author_id') is not None:
+                    blk_r = db.execute(
+                        "SELECT coalesce(auto_link_blocked, 0) FROM identities WHERE id=?",
+                        (int(ev['author_id']),),
+                    ).fetchone()
+                    if blk_r and int(blk_r[0] or 0) == 1:
+                        stats['skipped_unverified'] += 1
+                        continue
                 target_pid = int(ev['person_id'])
             elif ev['direction'] == 'self':
                 target_pid = _resolve_target_person_for_self_msg(db, ev['room_id'])
@@ -2006,7 +2044,7 @@ def add_manual_memory(
     p_row = db.execute("SELECT platform, account_id FROM people WHERE id=?", (int(person_id),)).fetchone()
     if not p_row:
         return {'ok': False, 'error_code': 'person_not_found', 'error': '联系人不存在'}
-    platform, account_id = p_row[0] or DEFAULT_PLATFORM, p_row[1] or DEFAULT_ACCOUNT
+    platform, account_id = p_row[0] or DEFAULT_PLATFORM, _me_acct(db, p_row[1])
 
     def _do():
         # Clear any old suppression tombstone if user explicitly adds it manually
@@ -2661,6 +2699,7 @@ def learn_communication_styles(db, person_id=None, platform=DEFAULT_PLATFORM, ac
     """P0-05: Learn 3-tier personal communication styles (global, category, person) strictly from
     verified, filtered real `self` messages (NEVER bots, quotes, duplicates, unverified self, or unsent AI drafts!)."""
     install_memory_tables(db)
+    account_id = _me_acct(db, account_id)
     gprefs = get_memory_preferences(db, platform=platform, account_id=account_id)
     if not gprefs.get('style_learning_enabled', True):
         return {'ok': True, 'skipped': True, 'reason': 'style_learning_disabled'}
@@ -3003,6 +3042,7 @@ def _row_to_style_dict(r):
 
 
 def _fetch_style_row(db, scope_type, scope_key, platform=DEFAULT_PLATFORM, account_id=DEFAULT_ACCOUNT):
+    account_id = _me_acct(db, account_id)
     cols = {c[1] for c in db.execute('pragma table_info(communication_styles)').fetchall()}
     ex_id_col = ", coalesce(example_event_ids_json,'[]')" if 'example_event_ids_json' in cols else ""
     r = db.execute(
@@ -3027,6 +3067,7 @@ def resolve_effective_style(db, person_id=None, request_style=None, extra_instru
     6. Generic default style
     Strictly isolates casual colleague salutations from clients/leaders!"""
     install_memory_tables(db)
+    account_id = _me_acct(db, account_id)
     prof = get_person_profile(db, person_id) if person_id is not None else None
     cat = (prof or {}).get('category') or ''
     if (not cat or cat in ('其他', '未确认联系人')) and person_id is not None:
@@ -3167,6 +3208,7 @@ def resolve_effective_style(db, person_id=None, request_style=None, extra_instru
 
 def update_style_manual_override(db, scope_type, scope_key, override_patch, platform=DEFAULT_PLATFORM, account_id=DEFAULT_ACCOUNT):
     install_memory_tables(db)
+    account_id = _me_acct(db, account_id)
     def _do():
         ex = _fetch_style_row(db, scope_type, str(scope_key), platform, account_id)
         mo = dict(ex['manual_override']) if ex else {}
@@ -3189,6 +3231,7 @@ def update_style_manual_override(db, scope_type, scope_key, override_patch, plat
 
 def reset_communication_style(db, scope_type='person', scope_key='0', platform=DEFAULT_PLATFORM, account_id=DEFAULT_ACCOUNT):
     install_memory_tables(db)
+    account_id = _me_acct(db, account_id)
     _run_tx(db, lambda: db.execute(
         "DELETE FROM communication_styles WHERE scope_type=? AND scope_key=? AND platform=? AND account_id=?",
         (scope_type, str(scope_key), platform, account_id),
@@ -3434,7 +3477,7 @@ def select_relevant_memories_for_context(
     room_title = c_row[0] if c_row else ''
     eff_rkind = room_kind or (c_row[1] if c_row else 'unknown')
     platform = (c_row[2] if c_row else DEFAULT_PLATFORM) or DEFAULT_PLATFORM
-    account_id = (c_row[3] if c_row else DEFAULT_ACCOUNT) or DEFAULT_ACCOUNT
+    account_id = _me_acct(db, c_row[3] if c_row else None)
 
     prefs = get_memory_preferences(db, person_id=person_id, platform=platform, account_id=account_id)
     cross_allowed = bool(prefs.get('cross_room_analysis_enabled', False)) if cross_room_override is None else bool(cross_room_override)
@@ -4517,7 +4560,7 @@ def get_room_memory_panel_data(db, room_id, person_id=None):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--db', default=os.environ.get('XINJIAN_CONTACTS_DB') or str(config.db_path()))
+    ap.add_argument('--db', default=os.environ.get('XINJIAN_CONTACTS_DB') or None)
     sub = ap.add_subparsers(dest='cmd', required=True)
 
     p_rp = sub.add_parser('room-panel')
@@ -4625,14 +4668,11 @@ def main():
     if args.cmd == 'eval-nl-extraction':
         print(json.dumps(evaluate_nl_extraction_quality(), ensure_ascii=False))
         return
-    dbp = Path(args.db).resolve()
+    dbp = Path(args.db or str(config.db_path())).resolve()
     ro = args.cmd in ('filter-contacts', 'list-memories', 'get-prefs', 'stats', 'diagnose-extraction')
-    con = sqlite3.connect(dbp.as_uri() + '?mode=ro', uri=True, timeout=5.0) if ro else sqlite3.connect(str(dbp), timeout=5.0)
-    if ro:
-        con.execute('pragma query_only=ON')
-    else:
-        con.execute('pragma foreign_keys=ON')
-        con.execute('pragma busy_timeout=5000')
+    import config as _cfg
+    con = _cfg.open_unified_db(dbp, readonly=ro, timeout=5.0)
+    if not ro:
         install_memory_tables(con)
         if con.in_transaction:
             con.commit()

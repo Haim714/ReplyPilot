@@ -137,7 +137,7 @@ def compensate_missing_live_ingest(db, room_id, tail, now, *, ttl_sec=180.0):
         ).fetchone():
             continue
         if has_links and db.execute(
-            "SELECT 1 FROM capture_links WHERE event_id=? AND method='native_reanchor' LIMIT 1",
+            "SELECT 1 FROM capture_links WHERE event_id=? AND method IN ('native_reanchor','native_initial_register') LIMIT 1",
             (eid,),
         ).fetchone():
             continue
@@ -258,7 +258,7 @@ def _align(db,page,pid):
     kind=cinfo[0] if cinfo else 'direct'
     visible=_visible(page[1])
     min_vis=3 if kind=='group' else 4
-    if kind=='direct' and len(visible)==3 and len(set(visible))==3:
+    if kind=='direct' and len(visible)==3 and len(set(visible))>=2:
         import personal_rules as _pr
         _r=_pr.get(db,rid)
         if _r and _r.get('mode') in ('natural','draft'):
@@ -381,7 +381,7 @@ def cycle(store,h,page,meta,previous,*,dispatch=True):
         return None,status
     import background_sync as bg
     w=bg.window_state();pid=w.get('dingtalk_pid');win=w.get('number')
-    if (not w.get('ok') or not w.get('window_bound') or w.get('window_count')!=1 or w.get('chat_window_count')!=1
+    if (not w.get('ok') or not w.get('window_bound') or w.get('chat_window_count')!=1
             or pid!=h.get('dingtalk_pid') or (pid,win)!=previous[1:3] or bg.scrolling()):return None,status
     hit=_align(store.db,page,pid)
     if not hit:return None,status
@@ -395,10 +395,16 @@ def _checked_cycle(store,h,page,meta,previous,*,dispatch=True):
     import background_sync as bg, scoped_reply as sr, inbox_pipeline as inbox
     db=store.db; now=time.time();w=bg.window_state();pid=w.get('dingtalk_pid');win=w.get('number')
     if (not meta.get('native_bottom') or not meta.get('read_only') or not w.get('ok') or not win
-            or not w.get('window_bound') or w.get('chat_window_count')!=1 or w.get('window_count')!=1
+            or not w.get('window_bound') or w.get('chat_window_count')!=1
             or w.get('window_mode_7') not in (*sr.BG_MODES,'foreground_visible') or pid!=h.get('dingtalk_pid')
             or bg.scrolling()):return None,'waiting_window'
-    check={}; again=bg.read(check,allow_native=True)
+    check={}
+    # 逻辑增量 4073: transient AX read failures (non_chat_page / window covered / session_unverified)
+    # must be a witnessed waiting state, never an uncaught exception that kills the worker process.
+    try:
+        again=bg.read(check,allow_native=True)
+    except bg.ReaderError:
+        return None,'read_retry'
     if again!=page or not check.get('native_bottom') or check.get('reader_path')!='native_table':return None,'window_changed'
     ib=bg.independent_bottom_probe(expected_room_title=page[0])
     if not ib.get('independent_bottom_evidence') or ib.get('room')!=page[0]:return None,'waiting_bottom'
@@ -413,8 +419,9 @@ def _checked_cycle(store,h,page,meta,previous,*,dispatch=True):
     if db.execute("select 1 from sync_gaps where room=? and state!='resolved'",(rid,)).fetchone():
         bg.evaluate_gaps(db,page[0],rows,rid,bg.pending_relevant(db,rid),True,[])
     if not inbox.complete(db,rid):return None,'pending_gap'
+    import account_guard as _ag
     acct=bg.resolve_real_account_evidence(db,observed_dingtalk_pid=pid,window_readable=True)
-    if not acct.get('live_account_verified') or acct.get('account_id')!='default':return None,'waiting_account'
+    if not acct.get('live_account_verified') or acct.get('account_id')!=_ag.resolve_db_account_id(db):return None,'waiting_account'
     h.update(acct);h.update(bot)
     h.update(active_room_id=rid,session_verified=True,window_bound=True,chat_window_count=1,
              window_number=win,window_state=fresh.get('state'),window_mode_7=fresh.get('window_mode_7'),

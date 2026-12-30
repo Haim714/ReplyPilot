@@ -21,9 +21,11 @@ def unopened_wave(db,health,anchor,after_hint,expected=10):
         WHERE b.room_id=? AND b.baseline_event_id=? AND b.baseline_position=?
           AND b.history_isolated=0 AND b.superseded_by_batch_id IS NULL
           AND b.peak_unread_count>0''',(room,anchor,pos)).fetchall()
+    import account_guard as _ag
+    _acct = _ag.resolve_db_account_id(db)
     now=time.time()
     ready=bool(health.get('session_verified') and health.get('live_account_verified')
-               and health.get('account_verified') and health.get('account_id')=='default'
+               and health.get('account_verified') and health.get('account_id')==_acct
                and health.get('storage_ok') and not health.get('auto_sync_paused')
                and health.get('active_room_id')
                and health.get('active_room_id')!=room and not health.get('independent_windows_read')
@@ -49,8 +51,8 @@ def unopened_wave(db,health,anchor,after_hint,expected=10):
     queued=db.execute('''SELECT state, json_extract(payload_json,'$.unread_before'),
         coalesce(json_array_length(payload_json,'$.prior_sources'),0),coalesce(lease_owner,'')
         FROM background_task_queue WHERE room_id=? AND task_type='select_session'
-          AND platform='dingtalk' AND account_id='default'
-          AND json_extract(payload_json,'$.batch_id')=?''',(room,batch)).fetchall()
+          AND platform='dingtalk' AND account_id=?
+          AND json_extract(payload_json,'$.batch_id')=?''',(room,_acct,batch)).fetchall()
     hints=db.execute('''SELECT m.unread_hint,m.preview_text,m.detected_at,m.is_truncated
         FROM multichannel_candidates m WHERE m.id>? AND m.room_id=? AND m.platform='dingtalk'
           AND m.channel='session_list' AND m.baseline_max_event_id=? AND m.baseline_max_position=?

@@ -10,9 +10,10 @@ import threading
 import time
 
 import ai_config as cfg
+import config as _cfg
 
 HERE = Path(__file__).resolve().parent
-REQUEST = HERE / '.request-draft-panel'
+REQUEST = _cfg.runtime_state_file('.request-draft-panel', create_dir=False)
 
 # Phase 6 P0-01: Separated AI Service State Machine (exact 10 states)
 AI_SERVICE_STATES = (
@@ -291,7 +292,7 @@ class Session:
             queue_deadline = time.time() + min(240.0, max(90.0, 45.0 * my_pos))
             try:
                 while self._active_ticket is not None or (self._queue and self._queue[0] != my_ticket):
-                    if cancel.is_set() or (HERE/'.sync-stop').exists() or time.time()>=self.scope[-1]:
+                    if cancel.is_set() or _cfg.stop_file(create_dir=False).exists() or time.time()>=self.scope[-1]:
                         if my_ticket in self._queue:
                             self._queue.remove(my_ticket)
                         self._queue_cancelled += 1
@@ -319,7 +320,7 @@ class Session:
         try:
             if len(body)>524288 or self.status!='ready' or self.proc.poll() is not None:
                 return None,'keychain_confirmation_required',0
-            if cancel.is_set() or (HERE/'.sync-stop').exists() or time.time()>=self.scope[-1]:
+            if cancel.is_set() or _cfg.stop_file(create_dir=False).exists() or time.time()>=self.scope[-1]:
                 with self._queue_cond:
                     self._queue_cancelled += 1
                 return None,'cancelled',0
@@ -414,7 +415,7 @@ def notify_recovery_trigger(reason, *, now_ts=None, reset_keychain_block=False):
     global _retry_count, _retries_exhausted, _keychain_blocked, _next_retry_at
     r = str(reason or 'system_event')
     _last_recovery_reason = r
-    if r in ('network_recovered', 'sleep_wake', 'storage_reconnected'):
+    if r in ('network_recovered', 'sleep_wake', 'zxx_reconnected'):
         if _last_runtime_error in ('network_error', 'temporarily_unavailable', 'rate_limit', 'timeout_outcome_unknown'):
             _last_runtime_error = ''
     if reset_keychain_block or r in ('user_unlock_clicked', 'keychain_unlocked'):
@@ -425,7 +426,7 @@ def notify_recovery_trigger(reason, *, now_ts=None, reset_keychain_block=False):
         _pending_recovery_trigger = r
         return
     # Genuine sleep/wake or DingTalk/数据盘 recovery: grant ONE bounded probe without looping!
-    if r in ('sleep_wake', 'dingtalk_restarted', 'storage_reconnected', 'sync_healed'):
+    if r in ('sleep_wake', 'dingtalk_restarted', 'zxx_reconnected', 'sync_healed'):
         if _retries_exhausted and r != 'sleep_wake':
             # Already exhausted ACL/locked retries -> wait for explicit user unlock or genuine wake!
             return
@@ -664,7 +665,7 @@ def poll(db, *, dingtalk_pid=None, now_ts=None, uptime_ts=None):
         _last_dingtalk_pid = int(dingtalk_pid)
 
     cleanup_orphan_helpers()
-    disabled=os.environ.get('XINJIAN_NO_KEYCHAIN')=='1' or (HERE/'.sync-stop').exists()
+    disabled=os.environ.get('XINJIAN_NO_KEYCHAIN')=='1' or _cfg.stop_file(create_dir=False).exists()
     if not _session and not REQUEST.exists() and not db.execute(
             "SELECT 1 FROM sqlite_master WHERE name='draft_resume_consent'").fetchone():return 'idle'
     scope = model_binding(db)

@@ -11,15 +11,19 @@ app binary/signature (they only touched Python logic and CLI bridges).
 import hashlib as _hashlib
 from pathlib import Path as _Path
 
-CODE_BUILD_VERSION = '4059'
-# P1-04 (逻辑增量 4062/4063): logic-only build revision. Unlike CODE_BUILD_VERSION this does NOT
-# change the signed app binary; it identifies the Python worker logic actually loaded.
-LOGIC_BUILD_VERSION = '4071'
+PRODUCT_VERSION = '4.1'
+CODE_BUILD_VERSION = '4085'
+# P0/P1 8项专项整改 (逻辑增量): logic build revision synced with formal multi-account Build 4085.
+LOGIC_BUILD_VERSION = '4085'
 CORE_RUNTIME_FILES = (
     'auto_sync.py', 'background_sync.py', 'sync.py', 'history_governance.py', 'message_ledger.py',
     'autopilot.py', 'background_ops.py', 'inbox_pipeline.py', 'review_handoff.py', 'scoped_reply.py',
     'reply_execution.py', 'draft_session.py', 'window_recovery.py', 'build_version.py',
     'native_reply.py', 'native_multiroom.py', 'group_rules.py', 'conversation_guard.py', 'self_badge.py', 'passive_baseline.py',
+    'reader_error.py', 'identity_policy.py',
+    'account_registry.py', 'account_context.py', 'account_storage.py', 'account_guard.py',
+    'account_migration.py', 'account_switch.py', 'account_ui_bridge.py',
+    'account_identity_evidence.py',
 )
 
 
@@ -75,6 +79,10 @@ INCREMENT_LABELS = {
     '4069': '钉钉重启后的账号复核、长会话识别',
     '4070': '首次创建账号指纹及会话基准恢复',
     '4071': '消息与入队记录同事务写入、近期任务恢复、收紧重启账号核验条件',
+    '4082': '多账号独立存储、切换与历史只读迁移',
+    '4083': '平台身份核验与账号绑定',
+    '4084': '统一数据库入口、运行状态与账号缓存隔离',
+    '4085': '新建账号初始化与回滚、有效身份时间校验和只读历史质量审计',
 }
 
 

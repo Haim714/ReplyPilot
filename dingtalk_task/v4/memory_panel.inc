@@ -3,11 +3,7 @@
 // Calls v4/memory_engine.py (strictly local, ZERO background cloud charges, ZERO raw DB IDs in user labels).
 
 static NSString *memoryEngineScriptPath(void){
- NSString *env=NSProcessInfo.processInfo.environment[@"XINJIAN_V4_DIR"];
- if(env.length)return [env stringByAppendingPathComponent:@"memory_engine.py"];
- NSString *fixed=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ReplyPilot/v4/memory_engine.py"];
- if([NSFileManager.defaultManager isReadableFileAtPath:fixed])return fixed;
- return [[NSBundle.mainBundle.bundlePath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"memory_engine.py"];
+ return xjRuntimePath(@"memory_engine.py");
 }
 
 static NSDictionary *runMemoryEngineCLI(NSArray<NSString*> *subArgs){

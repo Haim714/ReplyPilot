@@ -12,6 +12,7 @@ clearing, or force-migrating ambiguous legacy data:
   - unattributable_room   : 无法确认会话归属 (blank/unverified room title or multiple same-title formal rooms)
   - needs_manual_review   : 待人工确认 (fragment/too-short/partial evidence)
 """
+import config as rp_config
 import argparse
 import json
 import os
@@ -19,14 +20,13 @@ import re
 import sqlite3
 import sys
 from collections import Counter
-import config as rp_config
 from pathlib import Path
 
 V4_DIR = Path(__file__).resolve().parent
 if str(V4_DIR) not in sys.path:
     sys.path.insert(0, str(V4_DIR))
 
-DEFAULT_DB = str(rp_config.db_path())
+DEFAULT_DB = str(rp_config.DB_ROOT / rp_config.db_name())
 
 UI_CONTROL_WORDS = {
     '已读', '未读', '全部已读', '已送达', '回复', '发送', '点赞', '点踩', '复制',

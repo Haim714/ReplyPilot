@@ -44,8 +44,11 @@ def good_probe(expected_room_title=None):
 
 class Phase8Rework(unittest.TestCase):
     def setUp(self):
-        self.t = sync.Timeline(':memory:')
+        import test_account_fixture as taf
+        self._acct = taf.TEST_ACCOUNT_UUID
+        self.t = sync.Timeline(':memory:', account_id=self._acct)
         self.db = self.t.db
+        taf.stamp_test_db(self.db, self._acct)
 
     def tearDown(self):
         self.assertEqual(self.db.execute('pragma foreign_key_check').fetchall(), [])
@@ -53,8 +56,8 @@ class Phase8Rework(unittest.TestCase):
 
     def _room_with_history(self, rid, title, bodies):
         self.db.execute("insert into conversations(id,title,source_key,platform,account_id) values(?,?,?,?,?)",
-                        (rid, title, title, 'dingtalk', 'default'))
-        person = self.db.execute("select id from people where stable_id='self'").fetchone()[0]
+                        (rid, title, title, 'dingtalk', self._acct))
+        person = self.db.execute("select id from people where stable_id='self' or kind='self' order by id limit 1").fetchone()[0]
         author = self.db.execute("insert into identities(room,label,person,sender_type,confidence,stable_id) values(?,?,?,'self',1,'self')",
                                  (rid, '', person)).lastrowid
         for pos, body in enumerate(bodies):
@@ -71,7 +74,7 @@ class Phase8Rework(unittest.TestCase):
 
     def _health(self, rid, **kw):
         h = {'active_room_id': rid, 'session_verified': True, 'live_account_verified': True,
-             'account_id': 'default', 'window_bound': True, 'chat_window_count': 1,
+             'account_id': self._acct, 'window_bound': True, 'chat_window_count': 1,
              'window_mode_7': 'background_occluded', 'dingtalk_pid': 54190,
              'user_typing': False, 'ime_composing': False, 'bottom_evidence_trusted': False}
         h.update(kw)
@@ -182,8 +185,8 @@ class Phase8Rework(unittest.TestCase):
         with db:
             db.execute("CREATE TABLE IF NOT EXISTS inbox_review(tail INTEGER, room INTEGER, handled INTEGER)")
             db.execute("CREATE TABLE IF NOT EXISTS review_handoffs(tail INTEGER, room INTEGER, state TEXT, filled_body TEXT)")
-            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(1,'同名联系人','r1','dingtalk','default')")
-            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(2,'同名联系人','r2','dingtalk','default')")
+            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(1,'同名联系人','r1','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1))")
+            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(2,'同名联系人','r2','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1))")
             # ONLY room 1 has an open assistant-filled review draft.
             db.execute("insert into inbox_review(tail,room,handled) values(11,1,NULL)")
             db.execute("insert into review_handoffs(tail,room,state,filled_body) values(11,1,'filled','好的，我核实后马上回复您。')")
@@ -231,7 +234,7 @@ class Phase8Rework(unittest.TestCase):
             db.execute("CREATE TABLE IF NOT EXISTS inbox_review(tail INTEGER, room INTEGER, reason TEXT, handled REAL)")
             db.execute("CREATE TABLE IF NOT EXISTS review_handoffs(tail INTEGER, room INTEGER, state TEXT, self_event INTEGER, filled_body TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS inbox_draft_jobs(tail INTEGER, room INTEGER, status TEXT, decision_id INTEGER, draft_id TEXT, created REAL)")
-            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(11,'顾问','c11','dingtalk','default')")
+            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(11,'顾问','c11','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1))")
             db.execute("insert into events(id,room,direction,body,position,source,message_key,eligible) values(101,11,'other','在吗',0,'live','k101',0)")
             db.execute("insert into events(id,room,direction,body,position,source,message_key,eligible) values(102,11,'self','示例回复已确认',1,'live','k102',0)")
             # 4 tails: self_reply_seen + verified self event; handled no reply; expired_unsent; still open
@@ -277,7 +280,7 @@ class Phase8Rework(unittest.TestCase):
                 room_hash TEXT, title TEXT, batch_state TEXT, integrity_status TEXT, gap_reason TEXT, attempt_count INTEGER,
                 max_retries INTEGER, next_retry_at REAL, superseded_by_batch_id INTEGER, history_isolated INTEGER,
                 expected_incoming_count INTEGER, latest_unread_count INTEGER)""")
-            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(5,'归档会话','c5','dingtalk','default')")
+            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(5,'归档会话','c5','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1))")
             # task 1: stale archived observation (no unread, awaiting_new_event=1, last_changed 10 days ago)
             db.execute("""insert into session_sync_tasks(id,source,room_hash,room_id,title,unread,task_state,outcome_category,
                 awaiting_new_event,last_changed_at) values(1,'session_list','h1',5,'归档会话',0,'waiting_recheck','preview_only',0,'2026-12-10 10:00:00')""")
@@ -318,7 +321,7 @@ class Phase8Rework(unittest.TestCase):
         auto_sync.save_sync_config(db, {'mode': 'idle_auto_sync', 'idle_threshold_sec': 30, 'read_state_warning_acked': True,
                                         'auto_restore_origin': False, 'paused': False})
         with db:
-            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(18,'演示应用助手','演示应用助手','dingtalk','default')")
+            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(18,'演示应用助手','演示应用助手','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1))")
             db.execute("""insert into session_sync_tasks(id,source,room_hash,room_id,title,unread,task_state,outcome_category,retry_count,awaiting_new_event,last_result)
                 values(9,'session_list','h18',18,'演示应用助手',0,'waiting_recheck','preview_only',162,1,'target_not_visible_waiting_natural_open')""")
             db.execute("""insert into session_sync_batches(id,task_id,room_id,room_hash,title,batch_state,integrity_status,gap_reason,attempt_count,max_retries)
@@ -351,7 +354,7 @@ class Phase8Rework(unittest.TestCase):
 
     # ---------- P1-04 ----------
     def test_p1_04_logic_version_and_source_fingerprint_consistency(self):
-        self.assertEqual(bv.CODE_BUILD_VERSION, '4059')
+        self.assertTrue(str(bv.CODE_BUILD_VERSION).isdigit() and int(bv.CODE_BUILD_VERSION) >= 4059)
         self.assertTrue(str(bv.LOGIC_BUILD_VERSION).isdigit() and int(bv.LOGIC_BUILD_VERSION) >= 4064)
         self.assertIn(bv.LOGIC_BUILD_VERSION, bv.INCREMENT_LABELS)
         self.assertIn('4063', bv.INCREMENT_LABELS)
@@ -361,11 +364,11 @@ class Phase8Rework(unittest.TestCase):
         bsrc = Path(__file__).with_name('background_sync.py').read_text(encoding='utf-8')
         self.assertIn('logic_build_version=BV_RT.LOGIC_BUILD_VERSION', bsrc)
         self.assertIn('loaded_source_fingerprint=BV_RT.LOADED_SOURCE_FINGERPRINT', bsrc)
-        disk = {'product_version': '4.0', 'disk_installed_build': '4059', 'disk_build_time': '2026-12-28 20:03',
+        disk = {'product_version': str(getattr(bv, 'PRODUCT_VERSION', '4.1')), 'disk_installed_build': bv.CODE_BUILD_VERSION, 'disk_build_time': '2026-12-28 20:03',
                 'disk_executable_sha256': 'abc', 'bundle_id': 'app.replypilot.desktop'}
         with patch.object(dfa, 'read_disk_app_info', return_value=disk), \
              patch.object(dfa, 'read_running_workbench_info', return_value={'running': False, 'pid': None, 'running_build': '', 'build_time': '', 'executable_sha256': '', 'started_at': None}):
-            good = dfa.collect_version_details({'pid': 1234, 'code_build_version': '4059', 'logic_build_version': bv.LOGIC_BUILD_VERSION,
+            good = dfa.collect_version_details({'pid': 1234, 'code_build_version': bv.CODE_BUILD_VERSION, 'logic_build_version': bv.LOGIC_BUILD_VERSION,
                                                 'loaded_source_fingerprint': fp})
             self.assertTrue(good['worker_logic_matches_source'], good)
             self.assertTrue(good['all_consistent'], good)
@@ -444,7 +447,7 @@ class Phase8Rework(unittest.TestCase):
             db.execute("CREATE TABLE IF NOT EXISTS inbox_review(tail INTEGER, room INTEGER, reason TEXT, opened REAL, handled REAL)")
             db.execute("CREATE TABLE IF NOT EXISTS review_handoffs(tail INTEGER, room INTEGER, state TEXT, self_event INTEGER, filled_body TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS inbox_draft_jobs(tail INTEGER, room INTEGER, event_ids TEXT, status TEXT, decision_id INTEGER, draft_id TEXT, created REAL)")
-            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(10,'示例测试群','c10','dingtalk','default')")
+            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(10,'示例测试群','c10','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1))")
             # Reproduce exact #249 & #254: manual_review jobs with NO inbox_review row (0 actionable cards) + 1 genuine open review #390
             db.execute("insert into inbox_draft_jobs(tail,room,event_ids,status,decision_id,draft_id,created) values(249,10,'[249]','manual_review',NULL,NULL,1798094506.0)")
             db.execute("insert into inbox_draft_jobs(tail,room,event_ids,status,decision_id,draft_id,created) values(254,10,'[254]','manual_review',55,NULL,1798100164.0)")
@@ -473,7 +476,7 @@ class Phase8Rework(unittest.TestCase):
         with db:
             db.execute("CREATE TABLE IF NOT EXISTS inbox_review(tail INTEGER, room INTEGER, handled INTEGER)")
             db.execute("CREATE TABLE IF NOT EXISTS review_handoffs(tail INTEGER, room INTEGER, state TEXT, filled_body TEXT)")
-            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(1,'客户甲','r1','dingtalk','default')")
+            db.execute("insert into conversations(id,title,source_key,platform,account_id) values(1,'客户甲','r1','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1))")
             db.execute("insert into inbox_review(tail,room,handled) values(11,1,NULL)")
             db.execute("insert into review_handoffs(tail,room,state,filled_body) values(11,1,'filled','稍后发您合同。')")
         body = '稍后发您合同。'

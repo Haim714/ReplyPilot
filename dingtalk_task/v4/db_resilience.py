@@ -16,7 +16,7 @@ def check_storage_volume(db_path, *, min_free_mb=DEFAULT_MIN_FREE_MB, critical_f
     """Verify external volume & official DB availability WITHOUT ever creating a blank DB elsewhere."""
     p = Path(db_path)
     parent = p.parent
-    # Determine mount root (e.g. /Volumes/ExternalDrive when path starts with /Volumes/<name>)
+    # Determine mount root (e.g. /Volumes/Data when path starts with /Volumes/<name>)
     parts = p.parts
     if len(parts) >= 3 and parts[1] == 'Volumes':
         vol_root = Path('/Volumes') / parts[2]
@@ -353,7 +353,7 @@ def record_disconnect_window(db, disconnected_at, reconnected_at):
         pass
     try:
         import draft_session as ds
-        ds.notify_recovery_trigger('storage_reconnected', now_ts=reconnected_at)
+        ds.notify_recovery_trigger('zxx_reconnected', now_ts=reconnected_at)
     except Exception:
         pass
     return info

@@ -1,10 +1,21 @@
 import os,sys,subprocess,plistlib,time,fcntl,json
 from pathlib import Path
+import config as _cfg
 D=Path(__file__).resolve().parent
-STOP=D/'.sync-stop';HEALTH=D/'.sync-health';LABEL='app.replypilot.desktop.reader4';DOMAIN='gui/'+str(os.getuid());JOB=DOMAIN+'/'+LABEL
+STOP=_cfg.stop_file(create_dir=False);HEALTH=_cfg.health_file(create_dir=False);LABEL='app.replypilot.desktop.reader4';DOMAIN='gui/'+str(os.getuid());JOB=DOMAIN+'/'+LABEL
 P=Path.home()/'Library/LaunchAgents'/(LABEL+'.plist')
-PROBE=D/'.agent-proof'
-HOST=D/'信笺监听服务.app/Contents/MacOS/信笺监听服务'
+PROBE=_cfg.agent_proof_file(create_dir=False)
+def _resolve_host():
+    for cand in (
+        D / '信笺监听服务.app/Contents/MacOS/信笺监听服务',
+        _cfg.APP_BUNDLE.parent / '信笺监听服务.app/Contents/MacOS/信笺监听服务',
+    ):
+        if cand.is_file():
+            return cand
+    return D / '信笺监听服务.app/Contents/MacOS/信笺监听服务'
+
+
+HOST = _resolve_host()
 
 ERROR_HINTS={
  'accessibility_not_trusted':'辅助功能未授权：launchd 后台进程缺少辅助功能权限',
@@ -37,13 +48,20 @@ WINDOW_HINTS={
 def ctl(*args):return subprocess.run(['/bin/launchctl',*args],capture_output=True).returncode==0
 def loaded():return ctl('print',JOB)
 def busy():
-    with open(D/'.sync-lock','a') as f:
+    lp=_cfg.lock_file()
+    lp.parent.mkdir(parents=True,exist_ok=True)
+    with open(lp,'a') as f:
         try:fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:return True
     return False
 def read_health():
-    try:return json.loads(HEALTH.read_text())
-    except Exception:return {}
+    for cand in (_cfg.health_file(create_dir=False), HEALTH, D/'.sync-health'):
+        try:
+            if cand.is_file():
+                return json.loads(cand.read_text())
+        except Exception:
+            continue
+    return {}
 
 def summarize(h):
     if not h:return '状态文件不可读'
@@ -70,7 +88,9 @@ def summarize(h):
     return state+' '+str(err or '')
 
 def stop():
-    STOP.touch()
+    sf=_cfg.stop_file()
+    sf.parent.mkdir(parents=True,exist_ok=True)
+    sf.touch()
     if loaded():ctl('bootout',JOB)
     for _ in range(50):
         if not busy() and not loaded():
@@ -105,23 +125,30 @@ def start():
         install()
 
 def supervise():
+    stop_p = _cfg.stop_file()
+    health_p = _cfg.health_file()
+    probe_p = _cfg.agent_proof_file()
+    child_env = dict(os.environ)
+    child_env['PYTHONDONTWRITEBYTECODE'] = '1'
     if os.environ.get('XJ_LOGIN_AGENT')=='1':
         # Do not displace a working reader until the registered host can read on its own.
-        while not STOP.exists():
+        while not stop_p.exists():
             try:
                 rc=subprocess.run([str(D/'passive_reader')],cwd=D,stdout=subprocess.DEVNULL,
                                   stderr=subprocess.DEVNULL,timeout=18).returncode
             except (OSError,subprocess.TimeoutExpired):rc=-1
-            PROBE.write_text(json.dumps(dict(host=os.getppid(),checked=time.time(),code=rc)))
+            probe_p.parent.mkdir(parents=True,exist_ok=True)
+            probe_p.write_text(json.dumps(dict(host=os.getppid(),checked=time.time(),code=rc)))
             if not busy():break
             time.sleep(10)
+    child_env['XJ_HOST_PID']=str(os.getppid())
     os.environ['XJ_HOST_PID']=str(os.getppid())
     crash_times=[]
-    while not STOP.exists():
-        start=time.time();p=subprocess.Popen([sys.executable,'-B',str(D/'background_sync.py')],cwd=D)
+    while not stop_p.exists():
+        start=time.time();p=subprocess.Popen([sys.executable,'-B',str(D/'background_sync.py')],cwd=D,env=child_env)
         last_note=None
         while p.poll() is None:
-            if STOP.exists():
+            if stop_p.exists():
                 try:p.wait(20);return
                 except subprocess.TimeoutExpired:pass
                 p.terminate()
@@ -130,7 +157,7 @@ def supervise():
                 return
             h=read_health()
             now=time.time()
-            hb=h.get('heartbeat') or (HEALTH.stat().st_mtime if HEALTH.exists() else start)
+            hb=h.get('heartbeat') or (health_p.stat().st_mtime if health_p.exists() else start)
             # 卡死（心跳停更）才强制重启；读取失败由子进程按退避重试，不反复重启、不重置权限。
             if now-max(start,hb)>90:
                 p.terminate()
@@ -141,7 +168,7 @@ def supervise():
             if note!=last_note and h.get('state') in ('permission_missing','storage_unavailable','retry'):
                 last_note=note
             time.sleep(1)
-        if STOP.exists():return
+        if stop_p.exists():return
         crash_times=[t for t in crash_times if time.time()-t<60]+[time.time()]
         # 进程异常退出时递增退避，避免不停重启。
         time.sleep(min(30,4*len(crash_times)))

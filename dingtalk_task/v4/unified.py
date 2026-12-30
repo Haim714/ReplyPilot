@@ -1,23 +1,82 @@
 """Read-only DingTalk capture. One explicitly selected local profile per account."""
 import argparse, hashlib, os, sqlite3, subprocess, time
 from pathlib import Path
-from config import PROFILE
 from sync import Timeline
-from config import DB_ROOT as ROOT, db_path, publish_path
+from config import PROFILE, DB_ROOT as ROOT, db_path, publish_path
 
 class Store:
-    def __init__(self,root,profile):
-        if not profile.strip():raise ValueError('请指定账号档案')
-        self.path=db_path(profile,root)
-        self.t=Timeline(self.path)
+    def __init__(self,root,profile,*,account_uuid=None,account_id=None,base_root=None,readonly=None,allow_during_global_stop=True):
+        import account_context as ctx_mod
+        import account_guard as guard
+        import account_registry as reg
+        import account_storage as storage
+        import config as _cfg
+
+        # P0 #2: Even if caller passes legacy DEFAULT_DB_ROOT (`Store(ROOT, PROFILE)`), in multi-account
+        # mode NEVER bypass account_context to open the old legacy unified DB!
+        effective_root = root
+        if account_uuid is None and _cfg._is_legacy_default_db_root(root) and _cfg._strict_account_mode_enabled(base_root=base_root):
+            effective_root = None
+
+        ctx = ctx_mod.current_context() if (account_uuid is None and effective_root is None) else None
+        self._context_token = None
+        if account_uuid is not None:
+            auid = guard.assert_valid_account_uuid(account_uuid)
+            self.account_uuid = auid
+            rec = reg.get_account(auid, base_root=base_root)
+            is_ro, _ = guard.is_account_readonly(rec) if rec else (False, '')
+            eff_ro = is_ro if readonly is None else bool(readonly)
+            if not eff_ro and rec is not None:
+                guard.assert_write_permitted(rec, allow_during_global_stop=allow_during_global_stop, base_root=base_root)
+            self.path = storage.account_db_path(auid, base_root=base_root, allow_missing=False)
+            self.t = Timeline(self.path, account_id=auid, readonly=eff_ro)
+            db_meta = guard.verify_db_ownership(self.t.db, auid)
+            if not eff_ro and db_meta.get('readonly_archive'):
+                self.t.db.close()
+                raise guard.AccountReadOnlyError('该账号数据库标记为只读归档，禁止通过 Store 写入')
+            self.readonly = eff_ro
+            ctx_mod.register_connection(self.t.db, account_uuid=auid)
+        elif ctx is not None:
+            self.account_uuid = ctx.account_uuid
+            rec = reg.get_account(ctx.account_uuid, base_root=ctx.base_root)
+            is_ro, _ = guard.is_account_readonly(rec)
+            eff_ro = is_ro if readonly is None else bool(readonly)
+            if not eff_ro:
+                guard.assert_write_permitted(rec, allow_during_global_stop=allow_during_global_stop, base_root=ctx.base_root)
+            self.path = Path(ctx.db_path)
+            self.t = Timeline(self.path, account_id=ctx.account_uuid, readonly=eff_ro)
+            db_meta = guard.verify_db_ownership(self.t.db, ctx.account_uuid, ctx.storage_uuid)
+            if not eff_ro and db_meta.get('readonly_archive'):
+                self.t.db.close()
+                raise guard.AccountReadOnlyError('当前账号数据库标记为只读归档，禁止通过 Store 写入')
+            self.readonly = eff_ro
+            self._context_token = ctx.token()
+            ctx_mod.register_connection(self.t.db, account_uuid=ctx.account_uuid, context_generation=ctx.context_generation)
+        else:
+            if not profile.strip():raise ValueError('请指定账号档案')
+            self.account_uuid = None
+            self.readonly = bool(readonly)
+            self.path=db_path(profile,effective_root,base_root=base_root)
+            eff_aid = guard.assert_valid_account_uuid(account_id) if account_id is not None else None
+            self.t=Timeline(self.path, account_id=eff_aid, readonly=self.readonly)
+            # If an account context happens to be bound to this exact path, still track its connection!
+            active_ctx = ctx_mod.current_context()
+            if active_ctx is not None and Path(self.path).resolve() == Path(active_ctx.db_path).resolve():
+                self._context_token = active_ctx.token()
+                ctx_mod.register_connection(self.t.db, account_uuid=active_ctx.account_uuid, context_generation=active_ctx.context_generation)
         self.db=self.t.db
         self.db.execute('pragma busy_timeout=5000')
-        self.db.execute('create table if not exists recent(room text primary key, digest text not null)')
-        self.db.execute('create table if not exists stable_recent(room text primary key, digest text not null)')
-        self.db.commit()
+        if not self.readonly:
+            self.db.execute('create table if not exists recent(room text primary key, digest text not null)')
+            self.db.execute('create table if not exists stable_recent(room text primary key, digest text not null)')
+            self.db.commit()
         self.last_room_id=None
         self.last_resolution=None
-        if self.path==db_path():publish_path(self.path)
+        if self.account_uuid is None and not self.readonly and effective_root is None:
+            try:
+                if self.path==db_path():publish_path(self.path)
+            except Exception:
+                pass
     def stats(self,room,room_id=None):
         if room_id is not None:
             rid=(room_id,)
@@ -43,7 +102,13 @@ class Store:
             self.db.execute('insert or replace into recent values(?,?)',(rkey,digest))
             self.db.execute('insert or replace into stable_recent values(?,?)',(rkey,stable))
         return True
-    def close(self):self.db.close()
+    def close(self):
+        try:
+            import account_context as ctx_mod
+            ctx_mod.unregister_connection(self.db)
+        except Exception:
+            pass
+        self.db.close()
 
 def _view_meta(view):
     meta=view[4] if len(view)>4 and isinstance(view[4],dict) else {}

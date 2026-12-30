@@ -4,12 +4,17 @@ import scoped_reply as sr
 
 class NativeRecheck(unittest.TestCase):
     def setUp(self):
-        self.h=dict(state='native_listening',reader_path='native_table',account_id='default',account_verified=True,
+        import sqlite3
+        import test_account_fixture as taf
+        self._db = sqlite3.connect(':memory:')
+        self.addCleanup(self._db.close)
+        taf.stamp_test_db(self._db, taf.TEST_ACCOUNT_UUID)
+        self.h=dict(state='native_listening',reader_path='native_table',account_id=taf.TEST_ACCOUNT_UUID,account_verified=True,
             live_account_verified=True,account_evidence_source='user_reconfirmed_binding',storage_ok=True,db_identity='ok',
             dingtalk_pid=4,window_number=5,active_room_id=6,visible_tail_event_id=7,session_verified=True,
             heartbeat=99,_live_account_read_at=99,chat_window_count=1,window_count=1,window_bound=True,bottom_evidence_trusted=True)
         self.item=dict(room_id=6,trigger_event_ids=[7]); self.spec=dict(room_id=6,expected_dingtalk_pid=4,expected_window_number=5,task_id='test')
-        self.a=sr._LiveAdapter(None,self.item);self.a._ax_binding=(4,5);self.a._matches=Mock(return_value=True)
+        self.a=sr._LiveAdapter(self._db,self.item);self.a._ax_binding=(4,5);self.a._matches=Mock(return_value=True)
         self.err={'ok':False,'code':'real_account_unverified'}
         def mock(name,**kw):
             p=patch(name,**kw);self.addCleanup(p.stop);return p.start()

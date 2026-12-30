@@ -22,6 +22,7 @@ Implements:
 - P1-05: Persistent global & per-contact context preferences (`ai_context_preferences`).
 - P1-07: Bounded indexed SQL loading (O(depth) instead of O(total_events) for 50k+ rooms).
 """
+import config as rp_config
 import argparse
 import datetime
 import hashlib
@@ -31,7 +32,6 @@ import re
 import sqlite3
 import sys
 import uuid
-import config as rp_config
 from pathlib import Path
 
 V4_DIR = Path(__file__).resolve().parent
@@ -42,7 +42,7 @@ import auto_sync
 import contacts as C
 import room_identity as RI
 
-DEFAULT_DB = str(rp_config.db_path())
+DEFAULT_DB = str(rp_config.DB_ROOT / rp_config.db_name())
 
 # Privacy markers that MUST NEVER enter external AI requests
 PRIVACY_MARKER_RE = re.compile(
@@ -203,14 +203,11 @@ def install_ai_tables(db):
 
 def open_db(db_path, readonly=True):
     from pathlib import Path
-    p = Path(db_path or DEFAULT_DB).resolve(strict=True).as_uri()
+    import config as _cfg
+    p = Path(db_path or DEFAULT_DB).resolve(strict=True)
+    con = _cfg.open_unified_db(p, readonly=readonly, timeout=5.0)
     if readonly:
-        con = sqlite3.connect(f'{p}?mode=ro', uri=True, timeout=5.0)
-        con.execute('pragma query_only=ON')
         return con
-    con = sqlite3.connect(p+'?mode=rw', uri=True, timeout=5.0)
-    con.execute('pragma foreign_keys=ON')
-    con.execute('pragma busy_timeout=5000')
     C.install(con)
     RI.install(con)
     install_ai_tables(con)
@@ -512,7 +509,7 @@ def _fetch_room_meta(db, room_id):
     org_col = "coalesce(organization,'')" if 'organization' in cols else "''"
     row = db.execute(
         f"SELECT id, title, coalesce(kind,'unknown'), {kconf}, coalesce(platform,'dingtalk'), "
-        f"coalesce(account_id,'default'), {id_stat}, {org_col} FROM conversations WHERE id=?",
+        f"coalesce(account_id,''), {id_stat}, {org_col} FROM conversations WHERE id=?",
         (room_id,),
     ).fetchone()
     if not row:
@@ -768,7 +765,7 @@ def assemble_ai_context(
             "SELECT DISTINCT e.room FROM context_events e "
             "JOIN identities i ON i.id=e.author AND i.room=e.room "
             "JOIN conversations c ON c.id=e.room "
-            "WHERE i.person=? AND coalesce(c.platform,'dingtalk')=? AND coalesce(c.account_id,'default')=? "
+            "WHERE i.person=? AND coalesce(c.platform,'dingtalk')=? AND coalesce(c.account_id,'')=? "
             "ORDER BY e.id DESC LIMIT 1",
             (contact_meta['person_id'], contact_meta['platform'], contact_meta['account_id']),
         ).fetchone()
@@ -1040,7 +1037,7 @@ def assemble_ai_context(
         pid = contact_meta['person_id']
         # Find other rooms where this person appears (including other accounts to explicitly log isolation!)
         other_room_rows = db.execute(
-            "SELECT DISTINCT c.id, c.title, coalesce(c.kind,'unknown'), coalesce(c.platform,'dingtalk'), coalesce(c.account_id,'default') "
+            "SELECT DISTINCT c.id, c.title, coalesce(c.kind,'unknown'), coalesce(c.platform,'dingtalk'), coalesce(c.account_id,'') "
             "FROM identities i JOIN conversations c ON c.id=i.room "
             "WHERE i.person=? AND c.id!=? ORDER BY c.id",
             (pid, primary_rid),

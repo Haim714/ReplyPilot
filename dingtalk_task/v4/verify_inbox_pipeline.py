@@ -50,6 +50,7 @@ class Inbox(unittest.TestCase):
     text='明天能帮忙发一下进度吗？'
 
     def setUp(self):
+        import test_account_fixture as taf
         p_probe = patch.object(sync, 'independent_bottom_probe', _test_independent_bottom_probe)
         p_probe.start()
         self.addCleanup(p_probe.stop)
@@ -58,15 +59,24 @@ class Inbox(unittest.TestCase):
         env=patch.dict(os.environ, XINJIAN_NO_KEYCHAIN='1', XINJIAN_API_KEY='',
             XINJIAN_DEFAULTS_PLIST=temp.name+'/defaults', XINJIAN_AI_CONFIG_PATH=temp.name+'/config')
         env.start();self.addCleanup(env.stop)
-        db,_=_make_db(temp.name,config.db_name())
+        self._acct_env = taf.IsolatedAccountEnv(temp.name + '/acct_root')
+        self.addCleanup(self._acct_env.cleanup)
+        self._test_account_uuid = self._acct_env.account_uuid
+        db,_=_make_db(
+            str(self._acct_env.db_path.parent),
+            self._acct_env.db_path.name,
+            account_uuid=self._acct_env.account_uuid,
+            storage_uuid=self._acct_env.storage_uuid,
+        )
         discovery.ensure_tables(db)
         db.close()
-        self.store=Store(temp.name,'个人')
+        self.store=Store(None, '个人', account_uuid=self._acct_env.account_uuid, base_root=self._acct_env.root)
         self.addCleanup(self.store.close)
         self.db=self.store.db
         # Navigation cases exercise the opted-in idle path; zero-interference never navigates.
         ops.update_background_policy(self.db,{'background_mode':'user_idle','allow_change_unread':True})
         self.h={'window_number':111,'window_mode_7':'background_occluded','active_room_id':1,
+                'account_id':self._test_account_uuid,
                 'dingtalk_pid':54190,'bottom_evidence_trusted':True}
         self.state=dict(self.h,ok=True,number=111,active=0,window_bound=1,has_chat_area=1,
                         user_typing=0,ime_composing=0,input_state='empty_verified')
@@ -306,7 +316,7 @@ class Inbox(unittest.TestCase):
     def test_origin_ambiguous(self):
         self.discover()
         with self.db:
-            self.db.execute("INSERT INTO conversations(title,source_key,kind) VALUES(?,'other-identity','direct')",(self.origin,))
+            self.db.execute("INSERT INTO conversations(title,source_key,kind,account_id) VALUES(?,'other-identity','direct',?)",(self.origin,self._test_account_uuid))
         self.tick()
         self.assertEqual(self.sequence,[self.origin])
 
@@ -423,7 +433,7 @@ class Inbox(unittest.TestCase):
 
     def extra_cycle(self):
         auto_sync.save_sync_config(self.db,{'mode':'silent'})
-        self.h.update(account_id='default',account_verified=True)
+        self.h.update(account_id=self._test_account_uuid,account_verified=True)
         pages=list(sync.verified_extra_pages(self.db,self.origin,[(self.target,self.rows,None,{'source_window':'extra_window_silent'})]))
         rep=auto_sync.execute_pending_sync_cycle(self.store,self.origin,origin_room_id=1,
             silent_extra_windows_fn=lambda:pages,reconcile_fn=discovery.reconcile_discovery)

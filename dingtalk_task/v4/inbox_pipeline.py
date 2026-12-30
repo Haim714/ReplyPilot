@@ -25,7 +25,8 @@ class LiveInbox:
         self.evaluate_gaps = evaluate_gaps
         self.window = int(health.get('window_number') or 0)
         self.pid = int(health.get('dingtalk_pid') or 0)
-        self.account = health.get('account_id') or 'default'
+        import account_guard as _ag
+        self.account = _ag.resolve_db_account_id(store.db, health.get('account_id') or None, allow_legacy_default=False)
         self.origin_id = health.get('active_room_id')
         self.source = None
         self.env = {}
@@ -321,10 +322,12 @@ def set_group_consent(db,rid,enabled):
         if not enabled:
             db.execute('DELETE FROM inbox_group_grants WHERE room=?',(rid,))
             return {'ok':True,'enabled':False}
+        import account_guard as _ag
+        _acct_g = _ag.resolve_db_account_id(db)
         row=db.execute("""SELECT d.epoch FROM inbox_draft_consent d JOIN inbox_draft_grants g ON g.epoch=d.epoch
-            JOIN conversations c ON c.id=? AND c.platform='dingtalk' AND c.account_id='default'
+            JOIN conversations c ON c.id=? AND c.platform='dingtalk' AND c.account_id=?
             WHERE d.enabled=1 AND d.id=1 AND g.revoked_at IS NULL AND c.kind='group'
-              AND c.identity_status IN ('confirmed','inferred')""",(rid,)).fetchone()
+              AND c.identity_status IN ('confirmed','inferred')""",(rid,_acct_g)).fetchone()
         if not row:
             return {'ok':False,'error':'请先核实群聊并授权云端草稿'}
         db.execute('INSERT OR REPLACE INTO inbox_group_grants SELECT ?,?,coalesce(max(id),0),? FROM events',
@@ -333,8 +336,10 @@ def set_group_consent(db,rid,enabled):
 
 
 def _room_granted(db,rid,kind,ids,epoch,created):
+    import account_guard as _ag
+    _acct_r = _ag.resolve_db_account_id(db)
     actual=db.execute("""SELECT kind FROM conversations WHERE id=? AND platform='dingtalk'
-        AND account_id='default' AND identity_status IN ('confirmed','inferred')""",(rid,)).fetchone()
+        AND account_id=? AND identity_status IN ('confirmed','inferred')""",(rid,_acct_r)).fetchone()
     if not actual or actual[0]!=kind or not ids:
         return False
     if kind=='direct':
@@ -660,7 +665,7 @@ def repair_badge_review(db,batch_id):
             WHERE b.id=? AND b.sync_mode_used='natural_open' AND b.integrity_status='complete_verified'
               AND s.task_state='completed_full_body' AND s.unread=0 AND s.awaiting_new_event=0
               AND q.state='DONE' AND q.reason='superseded_by_completed_full_body'
-              AND q.platform='dingtalk' AND q.account_id='default' AND coalesce(q.lease_owner,'')=''
+              AND q.platform='dingtalk' AND q.account_id=c.account_id AND coalesce(q.lease_owner,'')=''
               AND json_extract(q.payload_json,'$.superseded_by_event_id')=s.linked_event_id
               AND json_extract(q.payload_json,'$.unread_before')=b.verified_incoming_count
               AND NOT EXISTS (SELECT 1 FROM inbox_draft_jobs j WHERE j.tail=s.linked_event_id)''',(batch_id,)).fetchall()
@@ -693,15 +698,17 @@ def repair_badge_review(db,batch_id):
 
 def _direct_peer(db, rid, ids):
     """Require one verified human identity throughout the actual consecutive tail."""
+    import account_guard as _ag
+    acct = _ag.resolve_db_account_id(db, None, allow_legacy_default=False)
     rows=db.execute('''SELECT e.id,e.author,CASE WHEN coalesce(l.person_id,i.person)=i.person
                          AND e.direction='other' AND coalesce(e.message_key,'')!='' THEN i.person END
         FROM canonical_events e
         LEFT JOIN identities i ON i.id=e.author AND i.room=e.room AND i.sender_type='human'
         LEFT JOIN identity_links l ON l.identity_id=e.author
         JOIN conversations c ON c.id=e.room
-        WHERE e.room=? AND e.position IS NOT NULL AND c.platform='dingtalk' AND c.account_id='default'
+        WHERE e.room=? AND e.position IS NOT NULL AND c.platform='dingtalk' AND c.account_id=?
           AND c.kind='direct' AND c.identity_status IN ('confirmed','inferred')
-        ORDER BY e.position DESC,e.id DESC LIMIT ?''',(rid,len(ids))).fetchall()
+        ORDER BY e.position DESC,e.id DESC LIMIT ?''',(rid,acct,len(ids))).fetchall()
     if (not rows or [r[0] for r in reversed(rows)]!=ids or not rows[0][2]
             or any(r[1:]!=rows[0][1:] for r in rows)):
         return None
@@ -897,7 +904,48 @@ def finish_job(db,tail,status,decision=None,draft=None,*,expected_epoch=None,cla
                 steps.append({'step':11,'name':'gpt_analyze_and_draft','ok':bool(draft),'status':status})
                 db.execute('''UPDATE assistant_read_records SET gpt_status=?,decision_id=coalesce(?,decision_id),
                               draft_id=?,pipeline_steps_json=? WHERE id=?''',(status,decision,draft or '',json.dumps(steps),rec))
+    if status in ('draft_ready', 'manual_review'):
+        _w_room = 0
+        try:
+            _wr = db.execute('SELECT room FROM inbox_draft_jobs WHERE tail=?', (tail,)).fetchone()
+            _w_room = int(_wr[0]) if (_wr and _wr[0]) else 0
+        except sqlite3.Error:
+            pass
+        notify_draft_ready(_w_room, tail)
     return status
+
+
+_DRAFT_READY_WAKE = threading.Event()
+_LAST_DRAFT_READY_MONOTONIC = 0.0
+_LAST_DRAFT_READY_INFO = (0, 0)  # (room_id, tail)
+
+
+def notify_draft_ready(room_id=0, tail=0):
+    """4077: Immediately wake the listener loop the instant a GPT draft finishes (<5ms wakeup)."""
+    global _LAST_DRAFT_READY_MONOTONIC, _LAST_DRAFT_READY_INFO
+    _LAST_DRAFT_READY_MONOTONIC = time.monotonic()
+    _LAST_DRAFT_READY_INFO = (int(room_id or 0), int(tail or 0))
+    _DRAFT_READY_WAKE.set()
+
+
+def wait_draft_ready_wake(timeout):
+    """Sleep up to `timeout` seconds, returning True immediately if a draft became ready."""
+    t = max(0.0, float(timeout or 0.0))
+    if _DRAFT_READY_WAKE.wait(t):
+        _DRAFT_READY_WAKE.clear()
+        return True
+    return False
+
+
+def has_fresh_draft_ready_wake(max_age=3.0):
+    return _LAST_DRAFT_READY_MONOTONIC > 0.0 and (time.monotonic() - _LAST_DRAFT_READY_MONOTONIC) <= float(max_age)
+
+
+def reset_draft_ready_wake():
+    global _LAST_DRAFT_READY_MONOTONIC, _LAST_DRAFT_READY_INFO
+    _DRAFT_READY_WAKE.clear()
+    _LAST_DRAFT_READY_MONOTONIC = 0.0
+    _LAST_DRAFT_READY_INFO = (0, 0)
 
 
 def _draft_speaker(db,rid,ids,kind,person):
@@ -922,10 +970,12 @@ def _draft_speaker(db,rid,ids,kind,person):
         return False
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='message_relations'").fetchone():
         return False
+    import account_guard as _ag
+    _acct_m = _ag.resolve_db_account_id(db)
     addressed=db.execute(f"""SELECT m.event_id,m.target_person_id,p.kind,m.confidence FROM message_relations m
-        LEFT JOIN people p ON p.id=m.target_person_id AND p.platform='dingtalk' AND p.account_id='default'
+        LEFT JOIN people p ON p.id=m.target_person_id AND p.platform='dingtalk' AND p.account_id=?
         WHERE m.room=? AND m.active=1 AND m.event_id IN ({q})
-          AND m.relation_type IN ('mention','at_mention','quote','reply_to','quote_reply')""",(rid,*ids)).fetchall()
+          AND m.relation_type IN ('mention','at_mention','quote','reply_to','quote_reply')""",(_acct_m,rid,*ids)).fetchall()
     if not addressed or not all(x[2]=='self' and (x[3] or 0)>=0.95 for x in addressed):
         return False
     import decision_engine as de
@@ -1124,18 +1174,21 @@ def _advance_inner(db, job, *, db_key, contact_pid, mock=False):
         return finish('awaiting_cloud_consent')
     if not current(db,rid,ids) or not 0<=time.time()-created<=300:
         return finish('stale_or_incomplete')
+    import account_guard as _ag
+    expected_acct = _ag.resolve_db_account_id(db, None, allow_legacy_default=False)
     info=db.execute('''SELECT c.kind,i.person,i.sender_type,c.identity_status,c.account_id FROM conversations c
         JOIN context_events e ON e.room=c.id JOIN identities i ON i.id=e.author
         WHERE e.id=? AND c.id=? AND c.platform='dingtalk' ''',(tail,rid)).fetchone()
-    if not info or info[2]!='human' or info[4]!='default' or info[3] not in ('confirmed','inferred'):
+    if not info or info[2]!='human' or info[4]!=expected_acct or info[3] not in ('confirmed','inferred'):
         return finish('manual_review',reason='identity')
     if not _draft_speaker(db,rid,ids,info[0],info[1]):
         if info[0]=='group' and grule and grule['mode'] in ('at_auto','draft') and info[1]:
             # Speaker is a verified human group member, just not @mentioning self (or @all/@other):
-            # silently finish as record-only without opening a false `identity` manual-review card!
+            # First give Native Cocoa `U+FFFC` @mention chips one instant live sidebar re-check in case
+            # DingTalk updated the sidebar preview slightly after `AXTable` rendered the bubble!
             q_chk = ','.join('?' * len(ids))
             spk_rows = db.execute(
-                f"""SELECT e.id, i.id FROM context_events e
+                f"""SELECT e.id, i.id, coalesce(e.body,'') FROM context_events e
                     JOIN identities i ON i.id=e.author AND i.room=e.room
                     LEFT JOIN identity_links l ON l.identity_id=i.id
                     WHERE e.room=? AND e.id IN ({q_chk}) AND e.direction='other'
@@ -1145,8 +1198,29 @@ def _advance_inner(db, job, *, db_key, contact_pid, mock=False):
                 (int(rid), *ids, int(info[1])),
             ).fetchall()
             if [x[0] for x in spk_rows] == list(ids) and len({x[1] for x in spk_rows}) == 1:
-                return finish('group_not_addressed')
-        return finish('manual_review',reason='identity')
+                fffc_cands = [(int(x[0]), int(x[1]), str(x[2] or '')) for x in spk_rows if '\ufffc' in str(x[2] or '')]
+                if fffc_cands and 0 <= time.time() - created <= 20:
+                    try:
+                        import group_rules as _gr_re
+                        import listener_service as _svc_re
+                        _h_re = _svc_re.read_health()
+                        _live_pid = int(_h_re.get('dingtalk_pid') or 0)
+                        _probe_age = abs(time.time() - float(_h_re.get('window_probe_ts') or 0))
+                        if _live_pid > 0 and _h_re.get('state') == 'native_listening' and _probe_age <= 15:
+                            _rt_row = db.execute("SELECT title FROM conversations WHERE id=?", (int(rid),)).fetchone()
+                            if _rt_row and _rt_row[0]:
+                                _got_m = _gr_re.resolve_native_group_mentions(
+                                    db, int(rid), str(_rt_row[0]), fffc_cands,
+                                    pid=_live_pid, retry_delays=(0.0,),
+                                )
+                                if _got_m and _draft_speaker(db, rid, ids, info[0], info[1]):
+                                    fffc_cands = None  # Resolved cleanly on second-chance sidebar check!
+                    except Exception:
+                        pass
+                if fffc_cands is not None:
+                    return finish('group_not_addressed')
+        if not _draft_speaker(db,rid,ids,info[0],info[1]):
+            return finish('manual_review',reason='identity')
     if not dm.valid(db,rid,info[1],ids,rule,time.time()):
         return finish('manual_review',reason='changed')
     if rule and rule['mode']=='natural' and not dm.in_hours(db,rid,time.time()):
@@ -1541,8 +1615,8 @@ def _pool_worker_loop():
             con = None
             requeue_needed = False
             try:
-                con = sqlite3.connect(db_path.as_uri() + '?mode=rw', uri=True, timeout=5)
-                con.execute('PRAGMA foreign_keys=ON')
+                import config as _cfg
+                con = _cfg.open_unified_db(db_path, readonly=False, timeout=5.0, attach_context=True, require_verified=True)
                 # Drain all due jobs for this room in ascending tail order; re-query after each job
                 # so newly merged/arrived continuous messages run immediately after an old job goes stale!
                 for _ in range(32):

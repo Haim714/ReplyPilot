@@ -97,6 +97,11 @@ static NSString *selectedTitleOfList(id list) {
     if (![sel isKindOfClass:NSArray.class] || sel.count != 1) return @"";
     return trim(av((__bridge AXUIElementRef)sel.firstObject, kAXDescriptionAttribute));
 }
+static NSString *selectedIdentifierOfList(id list) {
+    NSArray *sel = av((__bridge AXUIElementRef)list, kAXSelectedChildrenAttribute);
+    if (![sel isKindOfClass:NSArray.class] || sel.count != 1) return @"";
+    return trim(av((__bridge AXUIElementRef)sel.firstObject, kAXIdentifierAttribute));
+}
 static NSDictionary *findNativeStructure(id win) {
     NSMutableArray *areas = [NSMutableArray array], *lists = [NSMutableArray array], *titles = [NSMutableArray array];
     BOOL hasModal = NO;
@@ -168,6 +173,7 @@ static NSDictionary *findNativeStructure(id win) {
         @"viewport": viewport,
         @"list": sessionList,
         @"selected_title": selTitle ?: @"",
+        @"selected_identifier": selectedIdentifierOfList(sessionList) ?: @"",
         @"header_title": headerTitle ?: @"",
         @"has_modal": @(hasModal),
         @"composer_text": compText ?: @"",
@@ -187,13 +193,17 @@ int main(int argc, const char *argv[]) {
         NSString *wantTitle = @"";
         pid_t expectedPid = 0;
         NSString *expectedDraftSha = @"";
+        NSString *expectedRoomTitle = @"";  // 4074: verify target when several real chat windows exist
+        NSString *expectedIdent = @"";      // 4075 P0-4: verify exact AXRow identifier before & after switch
         int maxRows = 150;
         for (int i = 1; i < argc; i++) {
             if (!strcmp(argv[i], "--scan")) doScan = YES;
             else if (!strcmp(argv[i], "--switch") && i + 1 < argc) { doSwitch = YES; wantTitle = [NSString stringWithUTF8String:argv[++i]]; }
             else if (!strcmp(argv[i], "--expected-pid") && i + 1 < argc) expectedPid = (pid_t)atoi(argv[++i]);
             else if (!strcmp(argv[i], "--expected-draft-sha256") && i + 1 < argc) expectedDraftSha = [NSString stringWithUTF8String:argv[++i]];
+            else if (!strcmp(argv[i], "--expected-identifier") && i + 1 < argc) expectedIdent = [NSString stringWithUTF8String:argv[++i]];
             else if (!strcmp(argv[i], "--max-rows") && i + 1 < argc) maxRows = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--expected-room-title") && i + 1 < argc) expectedRoomTitle = [NSString stringWithUTF8String:argv[++i]];
         }
         if (!doScan && !doSwitch) {
             writeJSON(@{@"ok": @NO, @"reason": @"missing_mode"});
@@ -214,17 +224,60 @@ int main(int argc, const char *argv[]) {
         AXUIElementSetMessagingTimeout(root, 1.0);
         NSArray *wins = av(root, kAXWindowsAttribute);
         id mainWin = nil;
-        int visCount = 0;
+        int visCount = 0, chatCount = 0;
+        id axMain = av(root, kAXMainWindowAttribute), axFocused = av(root, kAXFocusedWindowAttribute);
+        NSMutableArray *chatWins = [NSMutableArray array];
+        /* 4074 P0-01: never require "exactly one visible window". Classify each window by
+           chat structure (message table + session list + header + composer), so file-preview /
+           settings / auxiliary windows cannot suppress listening. */
         if ([wins isKindOfClass:NSArray.class]) {
             for (id w in wins) {
                 if ([av((__bridge AXUIElementRef)w, kAXMinimizedAttribute) boolValue]) continue;
                 visCount++;
-                if (!mainWin) mainWin = w;
+                NSDictionary *u = findNativeStructure(w);
+                if (u && [u[@"selected_title"] length] && [u[@"header_title"] length]) {
+                    chatCount++;
+                    [chatWins addObject:w];
+                }
             }
         }
-        if (!mainWin || visCount != 1) {
+        if (!visCount) {
             CFRelease(root);
-            writeJSON(@{@"ok": @NO, @"reason": (visCount == 0 ? @"window_minimized_or_missing" : @"multiple_visible_windows"), @"visible_windows": @(visCount)});
+            writeJSON(@{@"ok": @NO, @"reason": @"window_minimized_or_missing", @"visible_windows": @(visCount)});
+            return 0;
+        }
+        if (chatCount == 1) {
+            mainWin = chatWins.firstObject;
+        } else if (chatCount > 1) {
+            // Multiple REAL chat windows: only proceed when the target conversation is provable.
+            id pick = nil;
+            if (expectedRoomTitle.length) {
+                for (id w in chatWins) {
+                    NSDictionary *u = findNativeStructure(w);
+                    if ([u[@"header_title"] isEqualToString:expectedRoomTitle]) {
+                        if (pick) { pick = nil; break; }
+                        pick = w;
+                    }
+                }
+            } else {
+                for (id pref in @[axFocused ?: NSNull.null, axMain ?: NSNull.null]) {
+                    if ([pref isKindOfClass:NSNull.class]) continue;
+                    for (id w in chatWins) if (CFEqual((__bridge CFTypeRef)w, (__bridge CFTypeRef)pref)) { pick = w; break; }
+                    if (pick) break;
+                }
+            }
+            // A switch with no verified target window could change what the user is reading.
+            if (!pick || (doSwitch && !expectedRoomTitle.length)) {
+                CFRelease(root);
+                writeJSON(@{@"ok": @NO, @"reason": @"ambiguous_chat_windows",
+                            @"visible_windows": @(visCount), @"chat_windows": @(chatCount)});
+                return 0;
+            }
+            mainWin = pick;
+        } else {
+            CFRelease(root);
+            writeJSON(@{@"ok": @NO, @"reason": @"native_sidebar_not_found",
+                        @"visible_windows": @(visCount), @"chat_windows": @(0)});
             return 0;
         }
         CGRect wf = boxOf(mainWin);
@@ -278,6 +331,8 @@ int main(int argc, const char *argv[]) {
                 @"composer_len": ui[@"composer_len"],
                 @"composer_sha256": ui[@"composer_sha256"],
                 @"total_list_rows": @(ch.count),
+                @"window_count": @(visCount),
+                @"chat_window_count": @(chatCount),
                 @"rows": rows,
             });
             return 0;
@@ -301,21 +356,39 @@ int main(int argc, const char *argv[]) {
                 return 0;
             }
         }
-        if (app.active) {
+        BOOL screenLocked = NO;
+        CFDictionaryRef sessDict = CGSessionCopyCurrentDictionary();
+        if (sessDict) {
+            id lv = (__bridge id)CFDictionaryGetValue(sessDict, CFSTR("CGSSessionScreenIsLocked"));
+            if ([lv isKindOfClass:NSNumber.class] && [lv boolValue]) screenLocked = YES;
+            CFRelease(sessDict);
+        }
+        if (app.active && !screenLocked) {
+            // 4075 P1-1: Immediately yield when user is actively typing, clicking, dragging, scrolling,
+            // or moving the pointer inside foreground DingTalk (never blocks background occluded mode!).
             double kbdIdle = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGEventKeyDown);
-            if (kbdIdle < 1.5) {
+            double lmdIdle = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGEventLeftMouseDown);
+            double rmdIdle = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGEventRightMouseDown);
+            double dragIdle = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGEventLeftMouseDragged);
+            double scrollIdle = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGEventScrollWheel);
+            double moveIdle = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGEventMouseMoved);
+            double minAct = fmin(kbdIdle, fmin(fmin(lmdIdle, rmdIdle), fmin(dragIdle, scrollIdle)));
+            if (minAct < 2.5 || moveIdle < 0.8) {
                 CFRelease(root);
-                writeJSON(@{@"ok": @NO, @"reason": @"user_typing_in_dingtalk", @"keyboard_idle_seconds": @(round(kbdIdle * 100) / 100.0)});
+                writeJSON(@{@"ok": @NO,
+                            @"reason": (kbdIdle < 2.5 ? @"user_typing_in_dingtalk" : @"user_active_in_dingtalk"),
+                            @"idle_seconds": @(round(fmin(minAct, moveIdle) * 100) / 100.0)});
                 return 0;
             }
         }
-        if ([ui[@"selected_title"] isEqualToString:wantTitle] && [ui[@"header_title"] isEqualToString:wantTitle]) {
+        if ([ui[@"selected_title"] isEqualToString:wantTitle] && [ui[@"header_title"] isEqualToString:wantTitle]
+            && (!expectedIdent.length || [ui[@"selected_identifier"] isEqualToString:expectedIdent])) {
             CFRelease(root);
             writeJSON(@{@"ok": @YES, @"method": @"already_selected", @"switched_to": wantTitle, @"active_after": @(app.active), @"preserved_review_draft": @(preservedReviewDraft)});
             return 0;
         }
 
-        // Locate EXACT UNIQUE row matching `wantTitle`
+        // Locate EXACT UNIQUE row matching `wantTitle` (and verify `expectedIdent` if supplied)
         NSMutableArray *hits = [NSMutableArray array];
         for (id r in ch) {
             AXUIElementRef re = (__bridge AXUIElementRef)r;
@@ -334,6 +407,12 @@ int main(int argc, const char *argv[]) {
             return 0;
         }
         AXUIElementRef targetRow = (__bridge AXUIElementRef)hits.firstObject;
+        NSString *targetIdent = trim(av(targetRow, kAXIdentifierAttribute));
+        if (expectedIdent.length && ![targetIdent isEqualToString:expectedIdent]) {
+            CFRelease(root);
+            writeJSON(@{@"ok": @NO, @"reason": @"identifier_mismatch"});
+            return 0;
+        }
         AXError err = AXUIElementPerformAction(targetRow, kAXPressAction);
         NSString *method = @"ax_press_background";
         if (err != kAXErrorSuccess) {
@@ -345,15 +424,17 @@ int main(int argc, const char *argv[]) {
             writeJSON(@{@"ok": @NO, @"reason": @"ax_action_failed", @"ax_error": @(err)});
             return 0;
         }
-        // Poll up to 900ms to confirm header actually loaded `wantTitle`!
+        // Poll up to 900ms to confirm header + selected title + selected identifier actually loaded `wantTitle`!
         BOOL loaded = NO;
-        NSString *afterHeader = @"", *afterSel = @"";
+        NSString *afterHeader = @"", *afterSel = @"", *afterIdent = @"";
         for (int attempt = 0; attempt < 15; attempt++) {
             usleep(60000);
             NSDictionary *ui2 = findNativeStructure(mainWin);
             afterHeader = ui2[@"header_title"] ?: @"";
             afterSel = ui2[@"selected_title"] ?: @"";
-            if ([afterHeader isEqualToString:wantTitle] && [afterSel isEqualToString:wantTitle]) {
+            afterIdent = ui2[@"selected_identifier"] ?: @"";
+            BOOL identOk = (!expectedIdent.length || [afterIdent isEqualToString:expectedIdent]);
+            if ([afterHeader isEqualToString:wantTitle] && [afterSel isEqualToString:wantTitle] && identOk) {
                 loaded = YES;
                 break;
             }

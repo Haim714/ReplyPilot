@@ -20,7 +20,8 @@ import sqlite3
 import time
 from pathlib import Path
 
-_DEFAULT_HEALTH_PATH = Path(__file__).resolve().parent / '.sync-health'
+import config as _cfg
+_DEFAULT_HEALTH_PATH = _cfg.health_file(create_dir=False)
 
 
 class SendAdapter:

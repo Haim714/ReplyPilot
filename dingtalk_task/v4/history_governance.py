@@ -269,6 +269,8 @@ def backfill_missing_review_ledger(db, *, now_ts=None):
         sources.extend(db.execute(
             "SELECT tail,room,NULL,NULL,state FROM review_handoffs WHERE state IN ('filled','self_reply_seen','superseded_by_followup')"
         ).fetchall())
+    import account_guard as _ag
+    acct = _ag.resolve_db_account_id(db, None, allow_legacy_default=False)
     with db:
         for tail, room, decision_id, draft_id, status in sources:
             tail = int(tail or 0)
@@ -280,8 +282,8 @@ def backfill_missing_review_ledger(db, *, now_ts=None):
                    (platform,account_id,room_id,tail_event_id,trigger_event_ids_json,
                     message_count,source_channel,received_at,decision_id,draft_id,
                     terminal_state,terminal_reason,updated_at)
-                   VALUES('dingtalk','default',?,?,?,1,'audit_backfill',?,?,?,?,?,?)""",
-                (int(room), tail, json.dumps([tail]), ts, decision_id, draft_id,
+                   VALUES('dingtalk',?,?,?,?,1,'audit_backfill',?,?,?,?,?,?)""",
+                (acct, int(room), tail, json.dumps([tail]), ts, decision_id, draft_id,
                  t_state, t_reason, ts),
             )
             existing.add(tail)
@@ -320,6 +322,270 @@ def reclassify_audit_ledger(db, *, now_ts=None):
             'by_terminal_state': by_state, 'items': items}
 
 
+def audit_history_gaps_and_pending(db):
+    """P1 #11: Read-only audit classifying unresolved sync_gaps (room-specific vs global non-chat)
+    and pending backlog (real pending message batches vs non-message UI/time/split noise).
+    Safe to run on readonly archives (ZERO writes)."""
+    out = {
+        'ok': True,
+        'unresolved_gaps_total': 0,
+        'unresolved_room_gaps': [],
+        'unresolved_global_gaps': [],
+        'pending_total': 0,
+        'pending_real_batches': 0,
+        'pending_noise_batches': 0,
+        'pending_by_room': {},
+    }
+    if _has_table(db, 'sync_gaps'):
+        rows = db.execute(
+            "SELECT id, room, state, coalesce(reason,''), last_trusted_position, last_trusted_event_id "
+            "FROM sync_gaps WHERE state != 'resolved' ORDER BY id ASC"
+        ).fetchall()
+        out['unresolved_gaps_total'] = len(rows)
+        for gid, rid, st, rsn, pos, eid in rows:
+            item = {'id': int(gid), 'room': rid, 'state': str(st), 'reason': str(rsn),
+                    'last_trusted_position': pos, 'last_trusted_event_id': eid}
+            if rid is None:
+                out['unresolved_global_gaps'].append(item)
+            else:
+                out['unresolved_room_gaps'].append(item)
+    if _has_table(db, 'pending'):
+        has_meta = _has_table(db, 'pending_meta')
+        p_rows = db.execute(
+            """SELECT p.room, coalesce(m.status,'waiting_anchor'), coalesce(m.reason,'')
+               FROM pending p LEFT JOIN pending_meta m ON m.room=p.room AND m.batch=p.batch
+               ORDER BY p.room"""
+            if has_meta else
+            "SELECT room, 'waiting_anchor', '' FROM pending ORDER BY room"
+        ).fetchall()
+        out['pending_total'] = len(p_rows)
+        for rid, st, rsn in p_rows:
+            is_noise = (
+                st == 'time_anchor'
+                or rsn in ('all_rows_time_labels', 'ui_toolbar_and_mention_fragments')
+                or str(rsn).startswith('possible_split_of_event_')
+            )
+            if is_noise:
+                out['pending_noise_batches'] += 1
+            else:
+                out['pending_real_batches'] += 1
+            rk = str(rid)
+            ent = out['pending_by_room'].setdefault(rk, {'total': 0, 'real': 0, 'noise': 0, 'reasons': []})
+            ent['total'] += 1
+            ent['noise' if is_noise else 'real'] += 1
+            if rsn and rsn not in ent['reasons']:
+                ent['reasons'].append(rsn)
+    return out
+
+
+def _classify_gap_item(rid, state, reason):
+    rsn = str(reason or '')
+    if rid is None:
+        return ('global_non_chat_page', '全局非聊天页历史记录（无对应会话），不阻塞具体联系人，归档留痕')
+    if rsn == 'window_minimized':
+        return ('room_window_minimized', '采集时窗口最小化，保留只读历史证据；未来激活该会话并完成真实底部核验前不伪造关闭')
+    if rsn == 'non_chat_page':
+        return ('room_non_chat_page', '采集时停留在非聊天页，保留只读历史证据；不回填或伪造关闭')
+    if 'pending' in rsn:
+        return ('room_pending_overlap', '存在未能唯一锚定的历史待定位片段，保留证据不强行合并')
+    return ('room_other_open_gap', f'保留只读历史缺口证据（{rsn or state}）')
+
+
+def _classify_pending_item(status, reason, keyed_rows, row_count):
+    st = str(status or 'waiting_anchor')
+    rsn = str(reason or '')
+    is_noise = (
+        st == 'time_anchor'
+        or rsn in ('all_rows_time_labels', 'ui_toolbar_and_mention_fragments')
+        or rsn.startswith('possible_split_of_event_')
+    )
+    if st == 'time_anchor' or rsn == 'all_rows_time_labels':
+        return (True, 'time_anchor_only', '纯时间分隔标签（非聊天消息），只读归档留痕')
+    if rsn == 'ui_toolbar_and_mention_fragments' or rsn.startswith('possible_split_of_event_'):
+        return (True, 'ui_fragment_or_split', '界面控件/疑似拆分片段（非独立消息），只读归档留痕')
+    if st == 'ambiguous' or rsn == 'single_row_position_ambiguous':
+        return (False, 'single_row_ambiguous', '单条位置存在歧义，拒绝猜测合并，保留原始待定位证据')
+    if st == 'partial':
+        return (False, 'partial_edge_fragment', '边缘裁切/部分片段，缺少唯一重叠锚点，保留待后续证据')
+    if keyed_rows and row_count and keyed_rows >= row_count:
+        return (False, 'keyed_unanchored_chain', '带唯一键但尚无历史重叠锚点，严禁猜测顺序，保留待真实历史锚定')
+    return (False, 'unkeyed_unanchored', '无唯一历史重叠锚点，保留原始证据不强行入库')
+
+
+def _valid_iso_like_ts(val):
+    s = str(val or '').strip()
+    if not s:
+        return False
+    # Accept YYYY-MM-DD HH:MM(:SS) or YYYY-MM-DDTHH:MM(:SS)
+    if len(s) < 16:
+        return False
+    if s[4:5] != '-' or s[7:8] != '-' or s[10:11] not in (' ', 'T'):
+        return False
+    return s[:4].isdigit() and s[5:7].isdigit() and s[8:10].isdigit()
+
+
+def audit_history_data_quality(db):
+    """P1-04: Comprehensive read-only item-by-item audit of historical sync_gaps,
+    pending batches, and message timestamp quality (captured_at / sent_at / time_anchor /
+    time_source / time_precision) across all conversations.
+
+    Strictly read-only (ZERO writes / ZERO DDL) and fully desensitized (NO chat bodies,
+    NO contact names). Safe on readonly archives (`PRAGMA query_only=ON`)."""
+    base = audit_history_gaps_and_pending(db)
+    gap_items = []
+    if _has_table(db, 'sync_gaps'):
+        for gid, rid, st, rsn, pos, eid, lkey in db.execute(
+            "SELECT id, room, state, coalesce(reason,''), last_trusted_position, "
+            "last_trusted_event_id, last_trusted_key "
+            "FROM sync_gaps WHERE state != 'resolved' ORDER BY id ASC"
+        ).fetchall():
+            cls, disp = _classify_gap_item(rid, st, rsn)
+            gap_items.append({
+                'gap_id': int(gid),
+                'room_id': int(rid) if rid is not None else None,
+                'scope': 'global' if rid is None else 'room',
+                'state': str(st or ''),
+                'reason': str(rsn or ''),
+                'last_trusted_position': pos,
+                'last_trusted_event_id': eid,
+                'has_trusted_key': bool(lkey),
+                'classification': cls,
+                'disposition': disp,
+            })
+
+    pending_items = []
+    pending_total_rows = 0
+    if _has_table(db, 'pending'):
+        has_meta = _has_table(db, 'pending_meta')
+        q = (
+            "SELECT p.rowid, p.room, p.batch, coalesce(m.status,'waiting_anchor'), "
+            "coalesce(m.reason,''), coalesce(m.observations,0), m.first_seen, m.last_seen "
+            "FROM pending p LEFT JOIN pending_meta m ON m.room=p.room AND m.batch=p.batch "
+            "ORDER BY p.room ASC, p.rowid ASC"
+            if has_meta else
+            "SELECT rowid, room, batch, 'waiting_anchor', '', 0, NULL, NULL FROM pending ORDER BY room ASC, rowid ASC"
+        )
+        for rowid, rid, raw, st, rsn, obs, fseen, lseen in db.execute(q).fetchall():
+            try:
+                rows = json.loads(raw or '[]')
+                if not isinstance(rows, list):
+                    rows = []
+            except (ValueError, TypeError):
+                rows = []
+            rc = len(rows)
+            keyed = sum(1 for x in rows if isinstance(x, (list, tuple)) and len(x) >= 2 and str(x[0] or '').strip())
+            pending_total_rows += rc
+            is_noise, cat, disp = _classify_pending_item(st, rsn, keyed, rc)
+            pending_items.append({
+                'rowid': int(rowid),
+                'room_id': int(rid) if rid is not None else None,
+                'row_count': rc,
+                'keyed_rows': keyed,
+                'status': str(st or ''),
+                'reason': str(rsn or ''),
+                'observations': int(obs or 0),
+                'first_seen': fseen,
+                'last_seen': lseen,
+                'is_noise': bool(is_noise),
+                'category': cat,
+                'disposition': disp,
+            })
+
+    time_quality = {
+        'events_total': 0,
+        'captured_at_present': 0,
+        'captured_at_missing': 0,
+        'captured_at_invalid': 0,
+        'exact_sent_at_count': 0,
+        'sent_at_invalid_count': 0,
+        'range_anchored_count': 0,
+        'unknown_time_count': 0,
+        'time_anchors_total': 0,
+        'by_time_source_precision': [],
+        'per_room': [],
+    }
+    if _has_table(db, 'events'):
+        ev_rows = db.execute(
+            "SELECT room, sent_at, captured_at, coalesce(time_source,'unknown'), "
+            "coalesce(time_precision,'unknown'), time_anchor FROM events"
+        ).fetchall()
+        room_kinds = {}
+        if _has_table(db, 'conversations'):
+            for cid, ckind in db.execute("SELECT id, coalesce(kind,'unknown') FROM conversations").fetchall():
+                room_kinds[int(cid)] = str(ckind or 'unknown')
+        by_tp = {}
+        per_room = {}
+        for cid, ckind in sorted(room_kinds.items()):
+            per_room[cid] = {
+                'room_id': cid, 'room_kind': ckind, 'total_events': 0,
+                'has_captured_at': 0, 'exact_sent_at': 0, 'range_only': 0, 'unknown_time': 0,
+            }
+        for rid, sent_at, cap_at, tsrc, tprec, tanc in ev_rows:
+            time_quality['events_total'] += 1
+            rk = int(rid) if rid is not None else -1
+            rm = per_room.setdefault(rk, {
+                'room_id': rk, 'room_kind': room_kinds.get(rk, 'unknown'),
+                'total_events': 0, 'has_captured_at': 0, 'exact_sent_at': 0, 'range_only': 0, 'unknown_time': 0,
+            })
+            rm['total_events'] += 1
+            if cap_at is not None and str(cap_at).strip():
+                time_quality['captured_at_present'] += 1
+                rm['has_captured_at'] += 1
+                if not _valid_iso_like_ts(cap_at):
+                    time_quality['captured_at_invalid'] += 1
+            else:
+                time_quality['captured_at_missing'] += 1
+
+            has_sent = bool(sent_at is not None and str(sent_at).strip())
+            has_anc = bool(tanc is not None and str(tanc).strip())
+            if has_sent:
+                time_quality['exact_sent_at_count'] += 1
+                rm['exact_sent_at'] += 1
+                if not _valid_iso_like_ts(sent_at):
+                    time_quality['sent_at_invalid_count'] += 1
+            elif has_anc or str(tprec) == 'range':
+                time_quality['range_anchored_count'] += 1
+                rm['range_only'] += 1
+            else:
+                time_quality['unknown_time_count'] += 1
+                rm['unknown_time'] += 1
+
+            k = (str(tsrc), str(tprec))
+            by_tp[k] = by_tp.get(k, 0) + 1
+
+        time_quality['by_time_source_precision'] = [
+            {'time_source': k[0], 'time_precision': k[1], 'count': v}
+            for k, v in sorted(by_tp.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+        for rm in per_room.values():
+            tot = max(1, rm['total_events'])
+            rm['exact_rate'] = round(rm['exact_sent_at'] / tot, 4)
+            rm['anchored_rate'] = round((rm['exact_sent_at'] + rm['range_only']) / tot, 4)
+        time_quality['per_room'] = [per_room[k] for k in sorted(per_room.keys())]
+    if _has_table(db, 'time_anchors'):
+        time_quality['time_anchors_total'] = int(db.execute('SELECT COUNT(*) FROM time_anchors').fetchone()[0])
+
+    return {
+        'ok': True,
+        'read_only_audit': True,
+        'gaps': {
+            'unresolved_total': len(gap_items),
+            'unresolved_room_count': sum(1 for g in gap_items if g['scope'] == 'room'),
+            'unresolved_global_count': sum(1 for g in gap_items if g['scope'] == 'global'),
+            'items': gap_items,
+        },
+        'pending': {
+            'total_batches': len(pending_items),
+            'total_rows': pending_total_rows,
+            'real_batches': base['pending_real_batches'],
+            'noise_batches': base['pending_noise_batches'],
+            'by_room': base['pending_by_room'],
+            'items': pending_items,
+        },
+        'time_quality': time_quality,
+    }
+
+
 def run_history_governance(db, *, now_ts=None):
     ts = float(now_ts if now_ts is not None else time.time())
     ensure_tables(db)
@@ -335,3 +601,22 @@ def run_history_governance(db, *, now_ts=None):
         db.execute('INSERT INTO history_audit_reports(audited_at,summary_json) VALUES(?,?)',
                    (ts, json.dumps(report, ensure_ascii=False)))
     return report
+
+
+def _cli_main():
+    import argparse
+    import config
+    ap = argparse.ArgumentParser(description='信笺助手历史数据只读质量审计工具')
+    ap.add_argument('--db', required=True, help='SQLite unified.sqlite3 路径')
+    ap.add_argument('command', choices=['quality-audit'])
+    args = ap.parse_args()
+    con = config.open_unified_db(args.db, readonly=True)
+    try:
+        res = audit_history_data_quality(con)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    finally:
+        con.close()
+
+
+if __name__ == '__main__':
+    _cli_main()

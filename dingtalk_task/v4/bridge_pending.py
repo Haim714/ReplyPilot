@@ -1,14 +1,15 @@
 """在用户空闲且钉钉已在前台时，用已验证的滚轮方案上翻寻找桥接记录，随后回到原位置。"""
 import json,os,subprocess,time
 from pathlib import Path
-from config import PROFILE
 from unified import Store,ROOT
 from chat_walk import movement
 
+from config import PROFILE
+import config as _cfg
 HERE=Path(__file__).resolve().parent
 SCROLL=HERE/'chat_scroll'
 IDLE=HERE/'idle_seconds'
-LOCK=HERE/'.scroll-lock'
+LOCK=_cfg.scroll_lock_file(create_dir=False)
 
 def raw(args,title=''):
     t0=time.monotonic()

@@ -2973,13 +2973,14 @@ def _ingest_silent_extra_windows(store, silent_extra_windows_fn, reconcile_fn=No
         etitle, erows, eev, erm = ep[0], ep[1], ep[2], ep[3]
         if not etitle or not erows:
             continue
-        prev = RI.preview_resolve_conversation_identity(db, etitle, erows, evidence=eev, room_meta=erm)
+        prev = RI.preview_resolve_conversation_identity(db, etitle, erows, evidence=eev, room_meta=erm, account_id=store.t.account_id)
         if prev.get('status') == 'isolated':
             with db:
                 RI.quarantine_unconfirmed_capture(
                     db, etitle, erows, evidence=eev, room_meta=erm,
                     reason='silent_window_identity_' + str(prev.get('reason') or 'isolated'),
                     candidate_room_ids=prev.get('candidate_room_ids'),
+                    account_id=store.t.account_id,
                     mode='silent_extra_window',
                 )
             results.append({'title': etitle, 'room_id': None, 'mode': 'silent_window', 'ok': False, 'reason': 'identity_isolated:' + str(prev.get('reason'))})
@@ -3728,7 +3729,12 @@ def execute_pending_sync_cycle(
 def build_sync_dashboard(db, health_path=None):
     """Build complete user-friendly sync management snapshot (read-only, desensitized)."""
     cfg = get_sync_config(db)
-    hp = Path(health_path) if health_path else (V4_DIR / '.sync-health')
+    import config as _cfg
+    hp = Path(health_path) if health_path else _cfg.health_file(create_dir=False)
+    if not hp.is_file() and not health_path:
+        alt_hp = V4_DIR / '.sync-health'
+        if alt_hp.is_file():
+            hp = alt_hp
     health = {}
     if hp.is_file():
         try:
@@ -4165,7 +4171,7 @@ def diagnose_pending_and_gaps(db):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--db', default=os.environ.get('XINJIAN_CONTACTS_DB') or str(config.db_path()))
+    ap.add_argument('--db', default=os.environ.get('XINJIAN_CONTACTS_DB') or None)
     sub = ap.add_subparsers(dest='cmd', required=True)
     sub.add_parser('status')
     sub.add_parser('get-config')
@@ -4182,10 +4188,9 @@ def main():
 
     args = ap.parse_args()
     ro = (args.cmd in ('status', 'get-config', 'audit-consistency', 'diagnostic-report'))
-    con = sqlite3.connect(f'file:{args.db}?mode=ro', uri=True, timeout=5.0) if ro else sqlite3.connect(args.db, timeout=5.0)
-    if ro:
-        con.execute('pragma query_only=ON')
-    else:
+    import config as _cfg
+    con = _cfg.open_unified_db(args.db or str(config.db_path()), readonly=ro, timeout=5.0)
+    if not ro:
         ensure_tables(con)
     try:
         if args.cmd == 'status':

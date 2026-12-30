@@ -870,6 +870,11 @@ def scroll_history_zero_interference(
 
 # ── P1-03: Multi-Session Per-Window Serial Queue ──
 
+def _bgo_acct(db, explicit=None):
+    import account_guard as _ag
+    return _ag.resolve_db_account_id(db, explicit, allow_legacy_default=False)
+
+
 def enqueue_background_task(
     db,
     *,
@@ -878,11 +883,12 @@ def enqueue_background_task(
     task_type='read_current',
     priority=50,
     platform='dingtalk',
-    account_id='default',
+    account_id=None,
     window_number=0,
     payload=None,
 ):
     """Enqueue a background session task. Deduplicates active QUEUED/RUNNING task of same (window, room, type)."""
+    account_id = _bgo_acct(db, account_id)
     install_background_ops_tables(db)
     wn = int(window_number or 0)
     source_key = (payload or {}).get('source_key')
@@ -921,9 +927,10 @@ def enqueue_background_task(
     return {'ok': True, 'deduplicated': False, 'task_id': tid, 'state': 'QUEUED'}
 
 
-def claim_next_serial_task(db, *, task_type=None, lease_owner='worker', platform='dingtalk', account_id='default', window_number=0):
+def claim_next_serial_task(db, *, task_type=None, lease_owner='worker', platform='dingtalk', account_id=None, window_number=0):
     """P1-03: Atomically claim at most ONE task per (platform, account_id, window_number) so
     multi-session operations on the same window execute strictly serially without conflicting."""
+    account_id = _bgo_acct(db, account_id)
     install_background_ops_tables(db)
     wn = int(window_number or 0)
     now_s = _now_iso()
@@ -1017,10 +1024,11 @@ def record_assistant_background_read(
     first_new_event_id=None, last_new_event_id=None, switch_method='ax_selected',
     focus_stole=False, mouse_moved=False, decision_id=None, draft_id='',
     gpt_status='pending_analysis', pipeline_steps=None,
-    platform='dingtalk', account_id='default',
+    platform='dingtalk', account_id=None,
 ):
     """Build 4034 Unread Red-Dot Compensation + 11-Step Pipeline Audit Ledger:
     persists every room background-viewed by the assistant along with GPT handoff status."""
+    account_id = _bgo_acct(db, account_id)
     install_background_ops_tables(db)
     with db:
         cur = db.execute("""
@@ -1168,7 +1176,7 @@ def classify_room_priority(db, *, room_id=None, room_kind='unknown', has_at_self
                         is_vip = True
                         break
             if not is_vip and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='real_send_policies'").fetchone():
-                pr = db.execute("SELECT policy_json FROM real_send_policies WHERE platform='dingtalk' AND account_id='default'").fetchone()
+                pr = db.execute("SELECT policy_json FROM real_send_policies WHERE platform='dingtalk' AND account_id=?", (_bgo_acct(db),)).fetchone()
                 if pr and pr[0]:
                     auth_r = json.loads(pr[0]).get('real_send_authorized_rooms', [])
                     if int(room_id) in set(int(x) for x in auth_r):
@@ -1231,7 +1239,7 @@ def _open_batch_id(db, sid, rid):
 
 
 def enqueue_from_pending_sources(
-    db, *, window_number=0, account_id='default', platform='dingtalk',
+    db, *, window_number=0, account_id=None, platform='dingtalk',
     popout_room_titles=None, current_room_title='', enqueue_select_for_notifications=False,
 ):
     """Step 1 -> Step 2 -> Step 3 (Build 4034):
@@ -1242,6 +1250,7 @@ def enqueue_from_pending_sources(
       fresh changed preview OR fresh unmerged notification banners) enter the queue!
     - Scores 4-tier priority (P0 VIP > P1 @me > P2 DM > P3 Group), defers ack-only groups, and skips
       current open room & Layer 1 popped-out independent windows!"""
+    account_id = _bgo_acct(db, account_id)
     install_background_ops_tables(db)
     enqueued = 0
     source_errors = 0
@@ -1353,7 +1362,7 @@ def run_multi_contact_batch_view(
     *,
     origin_room_title='',
     window_number=0,
-    account_id='default',
+    account_id=None,
     platform='dingtalk',
     max_rooms_per_batch=5,
     bridge_fn=None,
@@ -1367,6 +1376,7 @@ def run_multi_contact_batch_view(
       5. Pure-AX zero-interference switch -> 6. Verify actual chat target -> 7. Read full chat body
       8. Confirm messages saved -> 9. Record assistant_read_records -> 10. Restore original chat page
       11. Hand off newly saved rooms to GPT decision & draft generation (`on_batch_complete_fn`)!"""
+    account_id = _bgo_acct(db, account_id)
     install_background_ops_tables(db)
     policy = get_background_policy(db)
     es = dict(env_state or {})
@@ -1906,7 +1916,7 @@ def run_background_ops_tick(
     health_dict=None,
     *,
     window_number=0,
-    account_id='default',
+    account_id=None,
     platform='dingtalk',
     origin_room_title='',
     popout_room_titles=None,
@@ -1921,6 +1931,7 @@ def run_background_ops_tick(
     now_ts=None,
 ):
     """P0-04, P1-03 & P1-04 (Build 4033) + 4-Layer Zero-Interference Multi-Contact Batch Viewer (Build 4034)."""
+    account_id = _bgo_acct(db, account_id)
     install_background_ops_tables(db)
     ts = float(now_ts if now_ts is not None else time.time())
     h = health_dict if isinstance(health_dict, dict) else {}
@@ -2175,9 +2186,11 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     dbp = args.db or str(config.db_path('个人'))
-    con = sqlite3.connect(dbp, timeout=5)
+    ro = args.cmd in ('status', 'list-queue')
+    con = config.open_unified_db(dbp, readonly=ro, timeout=5.0)
     try:
-        install_background_ops_tables(con)
+        if not ro:
+            install_background_ops_tables(con)
         if args.cmd == 'inbox-drafts':
             from inbox_pipeline import set_consent,set_group_consent
             if args.group_room is not None:

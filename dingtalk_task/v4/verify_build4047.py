@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Comprehensive Build 4047 verification suite covering P0-01..P0-04 and P1-01..P1-04.
 Strictly isolated temporary / in-memory databases; ZERO real sends, ZERO cloud calls, ZERO writes to official DB."""
+import config as rp_config
 import json
 import os
 import sqlite3
 import tempfile
 import time
 import unittest
-import config as rp_config
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -27,7 +27,7 @@ import scoped_reply as sr
 import verify_personal_rules as personal_fx
 import verify_scoped_reply as scoped_fx
 
-OFFICIAL_DB = rp_config.db_path()
+OFFICIAL_DB = (rp_config.DB_ROOT / rp_config.db_name())
 
 
 class P001ZeroNewBatchRecoveryTests(unittest.TestCase):
@@ -38,11 +38,19 @@ class P001ZeroNewBatchRecoveryTests(unittest.TestCase):
         mem = sqlite3.connect(":memory:")
         src.backup(mem)
         src.close()
+        import test_account_fixture as taf
+        taf.stamp_test_db(mem, taf.TEST_ACCOUNT_UUID)
         return mem
 
     def test_batch83_repro_natural_archive_and_gpt_recovery(self):
+        import test_account_fixture as taf
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        aenv = taf.IsolatedAccountEnv(td.name + '/acct_root')
+        self.addCleanup(aenv.cleanup)
         mem = self._clone_official_mem()
         self.addCleanup(mem.close)
+        taf.stamp_test_db(mem, aenv.account_uuid, aenv.storage_uuid)
         # Reproduce exact Batch 83 zero-new stuck state in memory against current Room 11 tail
         with mem:
             mem.execute("DELETE FROM session_sync_batches WHERE room_id=11 AND id>83")
@@ -53,7 +61,28 @@ class P001ZeroNewBatchRecoveryTests(unittest.TestCase):
             r11_rule = dm.get(mem, 11)
             active_gid = (r11_rule or {}).get('grant_id') or ('test-nl-' + '0' * 32)
             mem.execute("UPDATE dm_preferences SET changed=0 WHERE room=11")
-            mem.execute("UPDATE ack_test_pairs SET baseline=NULL WHERE grant_id=?", (active_gid,))
+            # Ensure an active grant & test pair exist in the isolated in-memory clone regardless of live freeze
+            if not mem.execute("SELECT 1 FROM ack_grants WHERE grant_id=?", (active_gid,)).fetchone():
+                now_t = time.time()
+                boot_r = mem.execute("SELECT value FROM sync_state WHERE key='real_send_boot_session'").fetchone()
+                boot_s = boot_r[0] if (boot_r and boot_r[0]) else 'boot-test-4047'
+                mem.execute("INSERT OR REPLACE INTO sync_state(key,value) VALUES('real_send_boot_session',?)", (boot_s,))
+                mem.execute(
+                    "INSERT OR REPLACE INTO ack_grants(room,person,grant_id,boot,version,epoch,floor,granted,expires) "
+                    "VALUES(11,10,?,?,1,1,0,?,?)",
+                    (active_gid, boot_s, now_t - 60, now_t + 3600),
+                )
+                rcp_row = mem.execute(
+                    "SELECT id FROM real_send_receipts WHERE room_id=11 AND final_status='CONFIRMED_LOCAL' ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                rcp_id = int(rcp_row[0]) if rcp_row else 1
+                mem.execute(
+                    "INSERT OR REPLACE INTO ack_test_pairs(grant_id,room,person,receipt,author,self_event,dt_pid,anchor,anchor_digest,baseline) "
+                    "VALUES(?,11,10,?,63,NULL,54190,NULL,NULL,NULL)",
+                    (active_gid, rcp_id),
+                )
+            else:
+                mem.execute("UPDATE ack_test_pairs SET baseline=NULL WHERE grant_id=?", (active_gid,))
             latest_id, latest_pos, latest_key, body_tail = mem.execute(
                 "SELECT id, position, message_key, body FROM context_events WHERE room=11 ORDER BY position DESC, id DESC LIMIT 1"
             ).fetchone()
@@ -96,7 +125,7 @@ class P001ZeroNewBatchRecoveryTests(unittest.TestCase):
         pin_row = mem.execute("SELECT dt_pid FROM ack_test_pairs WHERE grant_id=?", (active_gid,)).fetchone()
         pin_pid = int(pin_row[0]) if (pin_row and pin_row[0]) else 54190
         h = dict(
-            active_room_id=11, account_id='default', live_account_verified=True, session_verified=True,
+            active_room_id=11, account_id=aenv.account_uuid, live_account_verified=True, session_verified=True,
             bottom_evidence_trusted=True, window_bound=True, chat_window_count=1, in_history_browse_mode=False,
             visible_tail_event_id=latest_id, latest_db_event_id=latest_id, dingtalk_pid=pin_pid,
         )
@@ -387,11 +416,11 @@ class P004AndP101CategoriesAndModesTests(unittest.TestCase):
         without requiring per-contact single_test or opening each chat, and shares ONE GPT session."""
         # Add a 2nd and 3rd verified unique-DM contact (including inferred/unverified + legacy unknown placeholder!)
         with self.db:
-            self.db.execute("INSERT INTO conversations(id,title,kind,platform,account_id,identity_status) VALUES(3,'测试联系人丙','direct','dingtalk','default','inferred')")
-            self.db.execute("INSERT INTO people(id,name,display_name,kind,platform,account_id,identity_status) VALUES(4,'测试联系人丙','测试联系人丙','human','dingtalk','default','unverified')")
-            self.db.execute("INSERT INTO identities(id,room,label,display_name,sender_type,person,platform,account_id,auto_link_blocked) VALUES(31,3,'测试联系人丙','测试联系人丙','human',4,'dingtalk','default',0)")
+            self.db.execute("INSERT INTO conversations(id,title,kind,platform,account_id,identity_status) VALUES(3,'测试联系人丙','direct','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),'inferred')")
+            self.db.execute("INSERT INTO people(id,name,display_name,kind,platform,account_id,identity_status) VALUES(4,'测试联系人丙','测试联系人丙','human','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),'unverified')")
+            self.db.execute("INSERT INTO identities(id,room,label,display_name,sender_type,person,platform,account_id,auto_link_blocked) VALUES(31,3,'测试联系人丙','测试联系人丙','human',4,'dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),0)")
             # Legacy orphaned unknown placeholder (zero messages) MUST NOT hide Room 3!
-            self.db.execute("INSERT INTO identities(id,room,label,display_name,sender_type,person,platform,account_id,auto_link_blocked) VALUES(32,3,'','未知','unknown',NULL,'dingtalk','default',0)")
+            self.db.execute("INSERT INTO identities(id,room,label,display_name,sender_type,person,platform,account_id,auto_link_blocked) VALUES(32,3,'','未知','unknown',NULL,'dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),0)")
             self.db.execute("INSERT INTO identity_links(identity_id,person_id,level,evidence,link_source) VALUES(31,4,'B_name_avatar','test','system')")
             # Room 2 (person 3) starts without real_send_authorized_rooms/contacts & unverified
             self.db.execute("UPDATE conversations SET identity_status='inferred' WHERE id=2")
@@ -511,12 +540,12 @@ class P102AndP103ReviewLifecycleAndNaturalDraftsTests(unittest.TestCase):
         rp.set_contact_execution_policy(self.db, 2, role='同事')
         rp.set_contact_execution_policy(self.db, 3, role='同事')
         for pid, rid, title in [(21, 21, '客户甲'), (22, 22, '新私聊乙'), (23, 23, '个人关闭丙')]:
-            self.db.execute("INSERT INTO people(id,name,display_name,kind,platform,account_id,identity_status) VALUES(?,?,?,'human','dingtalk','default','confirmed')", (pid, title, title))
-            self.db.execute("INSERT INTO conversations(id,source_key,title,kind,platform,account_id,identity_status) VALUES(?,?,?,'direct','dingtalk','default','confirmed')", (rid, f'rk-{rid}', title))
-            self.db.execute("INSERT INTO identities(id,room,label,display_name,person,sender_type,confidence,platform,account_id,auto_link_blocked) VALUES(?,?,?,?,?,'human',1.0,'dingtalk','default',0)", (100 + pid, rid, title, title, pid))
+            self.db.execute("INSERT INTO people(id,name,display_name,kind,platform,account_id,identity_status) VALUES(?,?,?,'human','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),'confirmed')", (pid, title, title))
+            self.db.execute("INSERT INTO conversations(id,source_key,title,kind,platform,account_id,identity_status) VALUES(?,?,?,'direct','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),'confirmed')", (rid, f'rk-{rid}', title))
+            self.db.execute("INSERT INTO identities(id,room,label,display_name,person,sender_type,confidence,platform,account_id,auto_link_blocked) VALUES(?,?,?,?,?,'human',1.0,'dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),0)", (100 + pid, rid, title, title, pid))
             self.db.execute("INSERT INTO identity_links(identity_id,person_id,level,evidence,link_source) VALUES(?,?,'B_name_avatar','test','system')", (100 + pid, pid))
             scoped_fx.fixture._add_ev(self.db, 500 + rid, rid, 100 + pid, 'other', '你好', 1)
-        self.db.execute("INSERT INTO conversations(id,source_key,title,kind,platform,account_id,identity_status) VALUES(24,'rk-g','项目大群','group','dingtalk','default','confirmed')")
+        self.db.execute("INSERT INTO conversations(id,source_key,title,kind,platform,account_id,identity_status) VALUES(24,'rk-g','项目大群','group','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),'confirmed')")
         self.db.commit()
 
         # Classify Person 21 as '客户', manually turn off Person 23 (keeping explicit=False like legacy personal off)
@@ -686,9 +715,9 @@ class P102AndP103ReviewLifecycleAndNaturalDraftsTests(unittest.TestCase):
         # Create a confirmed group chat (Room 30) with human member Person 30 (uncategorized!)
         with self.db:
             self.db.execute("UPDATE people SET name='米伟', display_name='米伟', kind='self' WHERE id=1")
-            self.db.execute("INSERT INTO people(id,name,display_name,kind,platform,account_id,identity_status) VALUES(30,'群友甲','群友甲','human','dingtalk','default','confirmed')")
-            self.db.execute("INSERT INTO conversations(id,source_key,title,kind,platform,account_id,identity_status) VALUES(30,'grp-30','测试工作群','group','dingtalk','default','confirmed')")
-            self.db.execute("INSERT INTO identities(id,room,label,display_name,person,sender_type,confidence,platform,account_id,auto_link_blocked) VALUES(300,30,'群友甲','群友甲',30,'human',1.0,'dingtalk','default',0)")
+            self.db.execute("INSERT INTO people(id,name,display_name,kind,platform,account_id,identity_status) VALUES(30,'群友甲','群友甲','human','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),'confirmed')")
+            self.db.execute("INSERT INTO conversations(id,source_key,title,kind,platform,account_id,identity_status) VALUES(30,'grp-30','测试工作群','group','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),'confirmed')")
+            self.db.execute("INSERT INTO identities(id,room,label,display_name,person,sender_type,confidence,platform,account_id,auto_link_blocked) VALUES(300,30,'群友甲','群友甲',30,'human',1.0,'dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),0)")
             self.db.execute("INSERT INTO identity_links(identity_id,person_id,level,evidence,link_source) VALUES(300,30,'B_name_avatar','test','system')")
             # Historical pre-authorization sync_gap (must be isolated once group is enabled!)
             self.db.execute("INSERT INTO sync_gaps(room, state, reason, started_at) VALUES(30, 'open', 'old_grp_gap', ?)", (time.time() - 86400,))
@@ -857,11 +886,11 @@ class P102AndP103ReviewLifecycleAndNaturalDraftsTests(unittest.TestCase):
         with self.db:
             self.db.execute(
                 "INSERT INTO conversations(id, source_key, title, kind, platform, account_id, identity_status) "
-                "VALUES(88, 'self-chat', '我（测试本人）', 'unknown', 'dingtalk', 'default', 'confirmed')"
+                "VALUES(88, 'self-chat', '我（测试本人）', 'unknown', 'dingtalk', (SELECT account_uuid FROM account_db_metadata WHERE id=1), 'confirmed')"
             )
             self.db.execute(
                 "INSERT INTO conversations(id, source_key, title, kind, platform, account_id, identity_status) "
-                "VALUES(89, 'grp-test', '测试群', 'group', 'dingtalk', 'default', 'confirmed')"
+                "VALUES(89, 'grp-test', '测试群', 'group', 'dingtalk', (SELECT account_uuid FROM account_db_metadata WHERE id=1), 'confirmed')"
             )
         addr_self = _de._detect_group_addressing(self.db, 89, [{'event_id': 9001, 'body': '@测试本人在吗？\n收到回复'}], {})
         self.assertEqual(addr_self['kind'], 'explicit_at_self')
@@ -915,24 +944,24 @@ class P102AndP103ReviewLifecycleAndNaturalDraftsTests(unittest.TestCase):
         with self.db:
             self.db.execute(
                 "INSERT INTO conversations(id, source_key, title, kind, platform, account_id, identity_status) "
-                "VALUES(91, 'self-chat-2', '我（测试本人）', 'unknown', 'dingtalk', 'default', 'confirmed')"
+                "VALUES(91, 'self-chat-2', '我（测试本人）', 'unknown', 'dingtalk', (SELECT account_uuid FROM account_db_metadata WHERE id=1), 'confirmed')"
             )
             self.db.execute(
                 "INSERT INTO conversations(id, source_key, title, kind, platform, account_id, identity_status) "
-                "VALUES(92, 'grp-checkin', '测试群2', 'group', 'dingtalk', 'default', 'confirmed')"
+                "VALUES(92, 'grp-checkin', '测试群2', 'group', 'dingtalk', (SELECT account_uuid FROM account_db_metadata WHERE id=1), 'confirmed')"
             )
             self.db.execute(
                 "INSERT INTO people(id, name, display_name, kind, platform, account_id, identity_status) "
-                "VALUES(31, '成员A', '成员A', 'human', 'dingtalk', 'default', 'confirmed')"
+                "VALUES(31, '成员A', '成员A', 'human', 'dingtalk', (SELECT account_uuid FROM account_db_metadata WHERE id=1), 'confirmed')"
             )
             self.db.execute(
                 "INSERT INTO identities(id, room, label, display_name, person, sender_type, platform, account_id) "
-                "VALUES(31, 92, '成员A', '成员A', 31, 'human', 'dingtalk', 'default')"
+                "VALUES(31, 92, '成员A', '成员A', 31, 'human', 'dingtalk', (SELECT account_uuid FROM account_db_metadata WHERE id=1))"
             )
             # Pre-auth baseline event + failed historical batch -> MUST NOT cause sync_incomplete_or_gap after group is enabled
             self.db.execute(
                 "INSERT INTO identities(id, room, label, display_name, person, sender_type, platform, account_id) "
-                "VALUES(32, 92, '我', '我', 1, 'self', 'dingtalk', 'default')"
+                "VALUES(32, 92, '我', '我', 1, 'self', 'dingtalk', (SELECT account_uuid FROM account_db_metadata WHERE id=1))"
             )
             self.db.execute(
                 "INSERT INTO events(id, room, message_key, direction, author, body, position, source, captured_at, eligible) "
@@ -1031,7 +1060,7 @@ class P102AndP103ReviewLifecycleAndNaturalDraftsTests(unittest.TestCase):
         as_src = Path(sr.__file__).with_name('auto_sync.py').read_text(encoding='utf-8')
         self.assertIn('stay_on_target_for_review', as_src)
         ap_src = Path(sr.__file__).with_name('autopilot.py').read_text(encoding='utf-8')
-        self.assertIn('xinjian_review_cards.json', ap_src)
+        self.assertIn('replypilot_review_cards.json', ap_src)
 
     def test_28_custom_risk_library_self_echo_heal_and_stale_wait_loop(self):
         """1) User-customizable risk_library controls high-risk interception (with GPT draft + manual_review,
@@ -1090,15 +1119,15 @@ class P102AndP103ReviewLifecycleAndNaturalDraftsTests(unittest.TestCase):
         with self.db:
             self.db.execute(
                 "INSERT INTO events(id,room,message_key,direction,author,body,position,source,captured_at,eligible) "
-                "VALUES(6,1,'mk-echo-6','self',NULL,'在呢，怎么啦？',4,'live',datetime('now'),0)"
+                "VALUES(6,1,'mk-echo-6','self',NULL,'在的，想聊什么呀？',4,'live',datetime('now'),0)"
             )
             self.db.execute(
                 """INSERT INTO real_send_receipts(
                      receipt_id, task_id, confirmation_id, room_id, person_id, reply_kind,
                      final_status, is_simulated, self_event_id, body_hash, body_len, body_safe_summary
-                   ) VALUES('rcpt-echo-1', 't-echo-1', 'c-echo-1', 1, 1, 'auto_dm', 'CONFIRMED_LOCAL', 0, 6, 'h', 6, '在呢，怎么啦？')"""
+                   ) VALUES('rcpt-echo-1', 't-echo-1', 'c-echo-1', 1, 1, 'auto_dm', 'CONFIRMED_LOCAL', 0, 6, 'h', 6, '在的，想聊什么呀？')"""
             )
-            self_hash = ds_mod.h(ds_mod.norm('在呢，怎么啦？'))
+            self_hash = ds_mod.h(ds_mod.norm('在的，想聊什么呀？'))
             hist_json = json.dumps([{'at': int(self.now), 'unread': 2, 'preview_hash': self_hash, 'delta': 2}])
             self.db.execute(
                 """INSERT INTO session_sync_batches(
@@ -1107,7 +1136,7 @@ class P102AndP103ReviewLifecycleAndNaturalDraftsTests(unittest.TestCase):
                      expected_incoming_count, fetched_other_count, fetched_self_count, fetched_total_count,
                      verified_incoming_count, latest_preview_hash, latest_preview_text,
                      unread_history_json, batch_state, integrity_status
-                   ) VALUES(104, 1, 'rh-1', '测试联系人', 3, 3, 2, 2, 2, 2, 0, 1, 1, 0, ?, '在呢，怎么啦？', ?, 'open', 'partial_gap')""",
+                   ) VALUES(104, 1, 'rh-1', '测试联系人', 3, 3, 2, 2, 2, 2, 0, 1, 1, 0, ?, '在的，想聊什么呀？', ?, 'open', 'partial_gap')""",
                 (self_hash, hist_json),
             )
         ev_heal = auto_sync.evaluate_batch_integrity(self.db, 104, tail_preview_matched=True)
@@ -1122,7 +1151,7 @@ class P102AndP103ReviewLifecycleAndNaturalDraftsTests(unittest.TestCase):
             self.db.execute("INSERT INTO people(id,name) VALUES(321,'成员甲'),(322,'成员乙')")
             self.db.execute(
                 "INSERT INTO identities(id,room,label,display_name,person,sender_type,platform,account_id) "
-                "VALUES(321,320,'成员甲','成员甲',321,'human','dingtalk','default'),(322,320,'成员乙','成员乙',322,'human','dingtalk','default')"
+                "VALUES(321,320,'成员甲','成员甲',321,'human','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1)),(322,320,'成员乙','成员乙',322,'human','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1))"
             )
             self.db.execute(
                 "INSERT INTO events(id,room,message_key,direction,author,body,position,source,captured_at,eligible) "
@@ -1135,7 +1164,7 @@ class P102AndP103ReviewLifecycleAndNaturalDraftsTests(unittest.TestCase):
                      decision_key, platform, account_id, room_id, person_id,
                      trigger_event_ids_json, trigger_version_digest, primary_msg_type,
                      decision_status, priority_level, risk_level, validity_state
-                   ) VALUES('dk-stale-321','dingtalk','default',320,321,'[3201]','d1','greeting','NO_REPLY_NEEDED','P3','R0','stale_policy_changed')"""
+                   ) VALUES('dk-stale-321','dingtalk',(SELECT account_uuid FROM account_db_metadata WHERE id=1),320,321,'[3201]','d1','greeting','NO_REPLY_NEEDED','P3','R0','stale_policy_changed')"""
             )
             self.db.execute(
                 "INSERT OR REPLACE INTO decision_checkpoints(job_name, baseline_event_id, last_event_id, processed_count, status) VALUES('bg_decision_scan', 3202, 3202, 1, 'idle')"

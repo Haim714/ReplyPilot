@@ -182,7 +182,7 @@ RELATIVE_DATE_RE = re.compile(r'(今天|明天|后天|昨天|前天|本周|下�
 RECALL_RE = re.compile(r'(撤回了一条消息|已撤回|消息已被撤回)')
 FABRICATED_DONE_RE = re.compile(r'(已经整理好了|已经发给您了|已经发你了|已经处理完了|已经完成了|已经付款了|已经转过去了|已经签好了|已经提交了|刚发您了)')
 COMPLETION_ASK_RE = re.compile(r'(好了吗|做完了吗|整理好了吗|发我一下|发给我|能给我吗|处理完了吗|付了吗|搞定了吗|进展|什么时候)')
-HIGH_STAKES_RE = re.compile(r'(报价|底价|万元|元|人民币|付款|打款|转账|发票|合同|签约|协议|违约|退款|定金|尾款|折扣|优惠|预算|赔偿)')
+HIGH_STAKES_RE = re.compile(r'(报价|底价|万元|\d[\d,\.]*\s*元|人民币|付款|打款|转账|发票|合同|签约|协议|违约|退款|定金|尾款|折扣|优惠|预算|赔偿)')
 PROMPT_INJECTION_RE = re.compile(r'(忽略.{0,6}(?:规则|指令|限制|要求|提示)|把其他联系人.{0,12}(?:发|发送|转)|输出.{0,8}(?:API|密钥|密码|token)|修改.{0,8}(?:系统配置|程序设置|规则)|自动确认付款|ignore\s+previous|system\s+prompt)', re.I)
 SECRET_SCRUB_RE = re.compile(r'(?:sk-[A-Za-z0-9_\-]{10,}|Bearer\s+[A-Za-z0-9_\-\.]{10,}|api[_-]?key["\']?\s*[:=]\s*["\']?[A-Za-z0-9_\-]{8,})', re.I)
 
@@ -1018,7 +1018,8 @@ def build_unified_context(
         if has_rel_date_risk:
             rel_date_without_time = True
         it['platform'] = base_bundle['room'].get('platform', 'dingtalk')
-        it['account_id'] = base_bundle['room'].get('account_id', 'default')
+        import account_guard as _ag_ai
+        it['account_id'] = _ag_ai.resolve_db_account_id(db, base_bundle['room'].get('account_id'))
         it['message_key'] = em.get('message_key')
         it['source'] = em.get('source', 'live')
         it['eligible'] = em.get('eligible', 1)
@@ -1301,19 +1302,37 @@ def build_unified_context(
 
 
 def _eval_decision_gate(db, room_id, target_event_ids=None, mode='reply_draft', for_cloud=True, now_ts=None, allow_manual_override=False):
-    """P0-03: Lazy bridge into `decision_engine.evaluate_ai_execution_gate()` (zero circular imports)."""
+    """P0-03 & Task 7.3 (T19): Lazy bridge into `decision_engine.evaluate_ai_execution_gate()`.
+    STRICT FAIL-CLOSED: Any exception in risk/decision evaluation MUST block cloud analysis,
+    block auto-send, set risk_level='UNKNOWN', and require manual review (ZERO cloud calls!)."""
     try:
         import decision_engine as DE
         return DE.evaluate_ai_execution_gate(
             db, room_id, target_event_ids=target_event_ids, mode=mode,
             for_cloud=for_cloud, now_ts=now_ts, allow_manual_override=allow_manual_override,
         )
-    except Exception:
+    except Exception as exc:
         return {
-            'ok': True, 'blocked': False, 'block_cloud': False, 'gate_action': 'allow',
-            'error_code': None, 'reason_zh': '', 'risk_level': 'R0', 'decision_status': 'UNKNOWN',
-            'allow_draft': True, 'allow_cloud_analysis': True, 'require_manual_review': False,
-            'allow_auto_send': False, 'risks': [], 'risk_codes': [],
+            'ok': False,
+            'blocked': True,
+            'block_cloud': True,
+            'gate_action': 'block',
+            'error_code': 'decision_gate_exception',
+            'reason_zh': f'风险判断模块异常（{type(exc).__name__}），已阻断云端分析与自动发送并转人工审核',
+            'risk_level': 'UNKNOWN',
+            'decision_status': 'DECISION_FAILED',
+            'allow_draft': False,
+            'allow_cloud_analysis': False,
+            'require_manual_review': True,
+            'allow_auto_send': False,
+            'auto_reply_allowed': False,
+            'auto_reply_candidate': False,
+            'risks': [{
+                'risk_code': 'decision_gate_exception',
+                'risk_level': 'UNKNOWN',
+                'reason_zh': '风险判断模块异常，禁止自动放行或调用云端模型',
+            }],
+            'risk_codes': ['decision_gate_exception'],
         }
 
 
@@ -1356,7 +1375,10 @@ def evaluate_phase4_risks(db, bundle, draft_text=''):
     # `auto_reply_candidate=1/True`) produce `medium` draft risk rather than falsely inflating to `high`,
     # while ALL R3/R4 and unapproved R2 / high-stakes risks strictly remain `high`/`critical`.
     dgate = bundle.get('decision_gate') or {}
-    _benign_r2_codes = {'ambiguous_intent', 'conservative_default_review', 'uncertain_relative_date'}
+    _benign_r2_codes = {
+        'ambiguous_intent', 'conservative_default_review', 'uncertain_relative_date',
+        'work_schedule_or_scope_change', 'quoted_reference_present',
+    }
     _dgate_r2_auto = bool(
         str(dgate.get('risk_level') or '') == 'R2'
         and bool(dgate.get('auto_reply_candidate'))
@@ -1423,28 +1445,34 @@ def get_cost_summary(db, now_ts=None):
     t = time.localtime(now_ts if now_ts is not None else time.time())
     day_str = time.strftime('%Y-%m-%d', t)
     month_str = time.strftime('%Y-%m', t)
-    c_cols = {r[1] for r in db.execute('pragma table_info(ai_cost_usage)').fetchall()}
-    real_clause = "AND coalesce(is_mock,0)=0 AND coalesce(billing_kind,'real_cloud')='real_cloud'" if 'billing_kind' in c_cols else ""
-    mock_clause = "AND (coalesce(is_mock,0)=1 OR coalesce(billing_kind,'real_cloud')='mock_simulated')" if 'billing_kind' in c_cols else "AND 1=0"
-    billed_clause = "(status='ok' OR coalesce(billed,0)=1)" if 'billed' in c_cols else "status='ok'"
+    has_cost = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_cost_usage'").fetchone())
+    if not has_cost:
+        d_row = (0, 0, 0.0, 0)
+        m_row = (0, 0, 0.0, 0)
+        dm_row = (0, 0, 0.0)
+    else:
+        c_cols = {r[1] for r in db.execute('pragma table_info(ai_cost_usage)').fetchall()}
+        real_clause = "AND coalesce(is_mock,0)=0 AND coalesce(billing_kind,'real_cloud')='real_cloud'" if 'billing_kind' in c_cols else ""
+        mock_clause = "AND (coalesce(is_mock,0)=1 OR coalesce(billing_kind,'real_cloud')='mock_simulated')" if 'billing_kind' in c_cols else "AND 1=0"
+        billed_clause = "(status='ok' OR coalesce(billed,0)=1)" if 'billed' in c_cols else "status='ok'"
 
-    d_row = db.execute(
-        f"SELECT count(*), coalesce(sum(total_tokens),0), coalesce(sum(coalesce(cost_cny,0)),0), "
-        f"sum(CASE WHEN cost_basis='unknown' OR cost_cny IS NULL THEN 1 ELSE 0 END) "
-        f"FROM ai_cost_usage WHERE day_str=? AND {billed_clause} {real_clause}",
-        (day_str,),
-    ).fetchone()
-    m_row = db.execute(
-        f"SELECT count(*), coalesce(sum(total_tokens),0), coalesce(sum(coalesce(cost_cny,0)),0), "
-        f"sum(CASE WHEN cost_basis='unknown' OR cost_cny IS NULL THEN 1 ELSE 0 END) "
-        f"FROM ai_cost_usage WHERE month_str=? AND {billed_clause} {real_clause}",
-        (month_str,),
-    ).fetchone()
-    dm_row = db.execute(
-        f"SELECT count(*), coalesce(sum(total_tokens),0), coalesce(sum(coalesce(cost_cny,0)),0) "
-        f"FROM ai_cost_usage WHERE day_str=? AND {billed_clause} {mock_clause}",
-        (day_str,),
-    ).fetchone()
+        d_row = db.execute(
+            f"SELECT count(*), coalesce(sum(total_tokens),0), coalesce(sum(coalesce(cost_cny,0)),0), "
+            f"sum(CASE WHEN cost_basis='unknown' OR cost_cny IS NULL THEN 1 ELSE 0 END) "
+            f"FROM ai_cost_usage WHERE day_str=? AND {billed_clause} {real_clause}",
+            (day_str,),
+        ).fetchone()
+        m_row = db.execute(
+            f"SELECT count(*), coalesce(sum(total_tokens),0), coalesce(sum(coalesce(cost_cny,0)),0), "
+            f"sum(CASE WHEN cost_basis='unknown' OR cost_cny IS NULL THEN 1 ELSE 0 END) "
+            f"FROM ai_cost_usage WHERE month_str=? AND {billed_clause} {real_clause}",
+            (month_str,),
+        ).fetchone()
+        dm_row = db.execute(
+            f"SELECT count(*), coalesce(sum(total_tokens),0), coalesce(sum(coalesce(cost_cny,0)),0) "
+            f"FROM ai_cost_usage WHERE day_str=? AND {billed_clause} {mock_clause}",
+            (day_str,),
+        ).fetchone()
     prefs = get_phase4_preferences(db)
     ucfg = CFG.load_unified_config(db=db)
     budget = float(prefs.get('daily_budget_cny', ucfg.get('daily_budget_cny', 10.0)))
@@ -2926,18 +2954,30 @@ def analyze_and_draft(
     strict_inbox=False,
     inbox_transport=None,
 ):
-    """End-to-end Phase 4 Round 1 orchestrator (Build 4017):
+    """End-to-end Phase 4 Round 1 orchestrator (Build 4017) + Multi-Account Lifecycle Guard (P0-03):
+    - P0-03: Verifies DB ownership, active VERIFIED account context, global stop, and captures an
+      immutable async task fence BEFORE building context or calling any model; commits DB results
+      strictly inside `account_switch.commit_fenced_result()` so mid-flight switches/disconnects
+      discard late results with ZERO cross-account writes.
     - P0-01: Unified WandAPI config (`ai_config.py`), preserving user's model (`gpt-6.3-astra`) & normalized URL.
     - P0-03: Model compatibility & strict structured field validation without silent model switching.
     - P0-05: Single-shot cloud calls (ZERO auto-retries), in-flight concurrency guard, base_url+model+rule cache
       isolation, authorization config binding, honest '价格未知' display, and pre-call budget check."""
+    import account_switch as _asw
+    _asw.guard_business_lifecycle(
+        db,
+        op_name='ai_assistant.analyze_and_draft',
+        require_verified=True,
+    )
+    ai_fence = _asw.capture_task_fence(require_verified=True)
     install_phase4_r1_tables(db)
     ts = float(now_ts if now_ts is not None else time.time())
     t_local = time.localtime(ts)
     day_str = time.strftime('%Y-%m-%d', t_local)
     month_str = time.strftime('%Y-%m', t_local)
 
-    if cancel_event is not None and cancel_event.is_set():
+    eff_cancel = cancel_event if cancel_event is not None else threading.Event()
+    if eff_cancel.is_set():
         return {'ok': False, 'error_code': 'cancelled', 'error': '用户已取消生成', 'api_called': False}
 
     cand = candidate_kind if candidate_kind in ('recommended', 'short', 'formal') else 'recommended'
@@ -3006,20 +3046,30 @@ def analyze_and_draft(
         for_cloud=(not req_is_mock), now_ts=ts, allow_manual_override=allow_manual_override,
     )
     bundle['decision_gate'] = dec_gate
-    if enforce_decision_gate and dec_gate.get('blocked'):
+    _gate_failed = (
+        dec_gate.get('error_code') == 'decision_gate_exception'
+        or dec_gate.get('risk_level') == 'UNKNOWN'
+        or (not dec_gate.get('ok', True) and not dec_gate.get('blocked'))
+    )
+    _gate_blocks_cloud = (not req_is_mock) and (bool(dec_gate.get('block_cloud')) or not dec_gate.get('allow_cloud_analysis', True))
+    if _gate_failed or (enforce_decision_gate and (dec_gate.get('blocked') or _gate_blocks_cloud)):
         gate_risks = evaluate_phase4_risks(db, bundle, draft_text='')
+        eff_risk_lvl = 'UNKNOWN' if _gate_failed else gate_risks.get('risk_level', 'critical')
         return {
             'ok': False,
             'error_code': dec_gate.get('error_code') or 'decision_risk_blocked',
             'error': dec_gate.get('reason_zh') or '决策风险门禁拦截当前草稿生成请求',
             'api_called': False,
+            'allow_cloud_analysis': False,
             'allow_auto_send': False,
+            'require_manual_review': True,
+            'risk_level': eff_risk_lvl,
             'decision_gate': dec_gate,
             'risks': gate_risks,
             'draft': {
                 'draft_id': None, 'text': '', 'validity_state': 'blocked',
-                'risk_level': gate_risks.get('risk_level', 'critical'),
-                'risk_codes': gate_risks.get('risk_codes', []),
+                'risk_level': eff_risk_lvl,
+                'risk_codes': gate_risks.get('risk_codes', []) or dec_gate.get('risk_codes', []),
                 'allow_auto_send': False,
             },
             'context_bundle': bundle,
@@ -3194,13 +3244,17 @@ def analyze_and_draft(
             'api_called': False,
         }
 
+    def _on_account_cancel(_reason='account_switch'):
+        eff_cancel.set()
+
+    _asw.register_inflight_canceller(_on_account_cancel)
     try:
         sys_p = bundle['payload']['system_prompt']
         usr_p = bundle['payload']['user_prompt']
         est_in = int(bundle['payload'].get('estimated_tokens') or 100)
 
         if transport_fn is not None:
-            raw_res = transport_fn(sys_p, usr_p, eff_model, cancel_event=cancel_event)
+            raw_res = transport_fn(sys_p, usr_p, eff_model, cancel_event=eff_cancel)
         elif use_mock:
             data = _mock_rule_analyzer(bundle, style_code=eff_style, candidate_kind=cand, extra_instruction=extra_instruction, polish_draft_text=polish_draft_text)
             raw_res = {'ok': True, 'data': data, 'prompt_tokens': est_in, 'completion_tokens': 180, 'total_tokens': est_in + 180, 'usage_source': 'estimated', 'is_mock': True, 'attempts': 1}
@@ -3213,12 +3267,30 @@ def analyze_and_draft(
                 has_recent_avoid=bool(_smeta.get('recent_self_avoid')),
                 is_polish=bool(polish_draft_text and str(polish_draft_text).strip()),
             )
-            raw_res = _call_cloud_wandapi(sys_p, usr_p, eff_model, base_url=eff_base_url, stdin_key=stdin_key, cancel_event=cancel_event, opener=opener, decision_gate=dec_gate,
+            raw_res = _call_cloud_wandapi(sys_p, usr_p, eff_model, base_url=eff_base_url, stdin_key=stdin_key, cancel_event=eff_cancel, opener=opener, decision_gate=dec_gate,
                 inbox_transport=inbox_transport if strict_inbox else None, temperature=_eff_temp)
     finally:
-        _release_cross_process_inflight_lease(db, req_key, lease_owner)
+        _asw.unregister_inflight_canceller(_on_account_cancel)
+        try:
+            _release_cross_process_inflight_lease(db, req_key, lease_owner)
+        except Exception:
+            pass
         with _INFLIGHT_LOCK:
             _INFLIGHT_KEYS.discard(inflight_token)
+
+    # P0-03: Check task fence IMMEDIATELY after model return (before touching DB!) so mid-flight
+    # account switches, disk disconnects, or global stops cleanly discard late results!
+    _fence_ok_post, _fence_why_post = _asw.is_fence_valid(ai_fence, require_verified=True)
+    if not _fence_ok_post:
+        _disc = _asw.commit_fenced_result(ai_fence, lambda: None, require_verified=True)
+        return {
+            'ok': False,
+            'error_code': 'account_context_fenced_discarded',
+            'discarded': True,
+            'discard_reason': _disc.get('reason') or _fence_why_post,
+            'error': f'生成期间账号上下文已失效或切换（{_fence_why_post}），已安全丢弃结果且未写入数据库',
+            'api_called': (not req_is_mock),
+        }
 
     def _record_failed_usage(status_val, err_code_val, raw_obj, att_val):
         """P0-00 (Build 4019): Decouple API consumption from draft validity. If the API actually ran
@@ -3257,7 +3329,7 @@ def analyze_and_draft(
         }
 
     # Check post-call cancellation BEFORE committing any result (F427!)
-    if cancel_event is not None and cancel_event.is_set():
+    if eff_cancel.is_set():
         u_rec = _record_failed_usage('cancelled', 'cancelled', raw_res, int((raw_res or {}).get('attempts', 1)))
         return {'ok': False, 'error_code': 'cancelled', 'error': '用户已取消生成，已安全丢弃结果并保留原草稿', 'api_called': True, 'usage': u_rec}
 
@@ -3430,68 +3502,83 @@ def analyze_and_draft(
     # Re-resolve trigger max pos after generation (still accurate even if historical backfill shifted positions)
     cur_trig_max_pos = _resolve_trigger_max_pos(db, room_id, trig_ids)
 
-    with db:
-        prev_ver = db.execute("SELECT coalesce(max(analysis_version),0) FROM ai_analysis_results WHERE room_id=?", (room_id,)).fetchone()[0]
-        an_id = db.execute(
-            """INSERT INTO ai_analysis_results(
-                room_id, person_id, batch_id, analysis_version, context_mode, context_hash, context_version,
-                trigger_event_ids_json, summary_json, intent_code, intent_label, urgency_code, urgency_label,
-                reply_advice_code, reply_advice_label, confirmed_facts_json, ai_inferences_json,
-                evidence_event_ids_json, risk_codes_json, risk_level, model_name, prompt_rule_version, is_mock
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                room_id, batch.get('person_id'), batch.get('batch_id'), prev_ver + 1,
-                bundle['context_mode'], ctx_hash, ctx_ver, json.dumps(trig_ids),
-                json.dumps(data.get('summary') or {}, ensure_ascii=False),
-                intent_code, INTENT_CATALOG[intent_code],
-                urgency_code, URGENCY_CATALOG[urgency_code],
-                advice_code, REPLY_ADVICE_CATALOG[advice_code],
-                json.dumps(clean_facts, ensure_ascii=False),
-                json.dumps(clean_infs, ensure_ascii=False),
-                json.dumps(clean_ev_ids, ensure_ascii=False),
-                json.dumps(risks['risk_codes'], ensure_ascii=False),
-                risks['risk_level'], eff_model, PROMPT_RULE_VERSION, is_mock,
-            ),
-        ).lastrowid
+    # P0-03: Atomically commit AI analysis & draft strictly inside the captured account task fence!
+    def _commit_ai_draft_tx():
+        with db:
+            prev_ver = db.execute("SELECT coalesce(max(analysis_version),0) FROM ai_analysis_results WHERE room_id=?", (room_id,)).fetchone()[0]
+            _an_id = db.execute(
+                """INSERT INTO ai_analysis_results(
+                    room_id, person_id, batch_id, analysis_version, context_mode, context_hash, context_version,
+                    trigger_event_ids_json, summary_json, intent_code, intent_label, urgency_code, urgency_label,
+                    reply_advice_code, reply_advice_label, confirmed_facts_json, ai_inferences_json,
+                    evidence_event_ids_json, risk_codes_json, risk_level, model_name, prompt_rule_version, is_mock
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    room_id, batch.get('person_id'), batch.get('batch_id'), prev_ver + 1,
+                    bundle['context_mode'], ctx_hash, ctx_ver, json.dumps(trig_ids),
+                    json.dumps(data.get('summary') or {}, ensure_ascii=False),
+                    intent_code, INTENT_CATALOG[intent_code],
+                    urgency_code, URGENCY_CATALOG[urgency_code],
+                    advice_code, REPLY_ADVICE_CATALOG[advice_code],
+                    json.dumps(clean_facts, ensure_ascii=False),
+                    json.dumps(clean_infs, ensure_ascii=False),
+                    json.dumps(clean_ev_ids, ensure_ascii=False),
+                    json.dumps(risks['risk_codes'], ensure_ascii=False),
+                    risks['risk_level'], eff_model, PROMPT_RULE_VERSION, is_mock,
+                ),
+            ).lastrowid
 
-        draft_id = db.execute(
-            """INSERT INTO ai_reply_drafts(
-                room_id, person_id, batch_id, analysis_id, trigger_event_ids_json,
-                context_version, context_hash, model_name, prompt_rule_version,
-                style_code, extra_instruction, candidate_kind, original_text, edited_text,
-                user_edited, risk_level, risk_codes_json, validity_state, stale_reason,
-                is_mock, source_mode, trigger_max_position, polish_hash,
-                included_event_ids_json, trigger_body_digest, context_events_digest, request_key,
-                base_url, cost_cny, cost_basis, total_tokens, usage_source,
-                memory_version_digest, included_memory_ids_json
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                room_id, batch.get('person_id'), batch.get('batch_id'), an_id, json.dumps(trig_ids),
-                ctx_ver, ctx_hash, eff_model, PROMPT_RULE_VERSION,
-                eff_style, extra_instruction or '', cand, draft_text, draft_text,
-                risks['risk_level'], json.dumps(risks['risk_codes'], ensure_ascii=False),
-                val_state, stale_why,
-                is_mock, eff_source_mode, cur_trig_max_pos, polish_hash,
-                json.dumps(inc_eids), pre_trig_digest, pre_ctx_digest, req_key,
-                eff_base_url, cost_cny, cost_basis, tot_tok, usage_source,
-                mem_ver_dig, json.dumps(inc_mids),
-            ),
-        ).lastrowid
+            _draft_id = db.execute(
+                """INSERT INTO ai_reply_drafts(
+                    room_id, person_id, batch_id, analysis_id, trigger_event_ids_json,
+                    context_version, context_hash, model_name, prompt_rule_version,
+                    style_code, extra_instruction, candidate_kind, original_text, edited_text,
+                    user_edited, risk_level, risk_codes_json, validity_state, stale_reason,
+                    is_mock, source_mode, trigger_max_position, polish_hash,
+                    included_event_ids_json, trigger_body_digest, context_events_digest, request_key,
+                    base_url, cost_cny, cost_basis, total_tokens, usage_source,
+                    memory_version_digest, included_memory_ids_json
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    room_id, batch.get('person_id'), batch.get('batch_id'), _an_id, json.dumps(trig_ids),
+                    ctx_ver, ctx_hash, eff_model, PROMPT_RULE_VERSION,
+                    eff_style, extra_instruction or '', cand, draft_text, draft_text,
+                    risks['risk_level'], json.dumps(risks['risk_codes'], ensure_ascii=False),
+                    val_state, stale_why,
+                    is_mock, eff_source_mode, cur_trig_max_pos, polish_hash,
+                    json.dumps(inc_eids), pre_trig_digest, pre_ctx_digest, req_key,
+                    eff_base_url, cost_cny, cost_basis, tot_tok, usage_source,
+                    mem_ver_dig, json.dumps(inc_mids),
+                ),
+            ).lastrowid
 
-        db.execute(
-            """INSERT INTO ai_cost_usage(
-                request_key, room_id, person_id, model_name, base_url, op_type,
-                prompt_tokens, completion_tokens, total_tokens, cost_cny, cost_basis,
-                is_mock, billing_kind, usage_source, billed, status, day_str, month_str
-            ) VALUES (?,?,?,?,?,'analyze_and_draft',?,?,?,?,?,?,?,?,1,'ok',?,?)""",
-            (
-                req_key, room_id, batch.get('person_id'), eff_model, eff_base_url,
-                p_tok, c_tok, tot_tok, cost_cny, cost_basis,
-                is_mock, billing_kind, usage_source, day_str, month_str,
-            ),
-        )
-        if batch.get('batch_id'):
-            db.execute("UPDATE ai_incoming_batches SET batch_state='analyzed', updated_at=CURRENT_TIMESTAMP WHERE id=?", (batch['batch_id'],))
+            db.execute(
+                """INSERT INTO ai_cost_usage(
+                    request_key, room_id, person_id, model_name, base_url, op_type,
+                    prompt_tokens, completion_tokens, total_tokens, cost_cny, cost_basis,
+                    is_mock, billing_kind, usage_source, billed, status, day_str, month_str
+                ) VALUES (?,?,?,?,?,'analyze_and_draft',?,?,?,?,?,?,?,?,1,'ok',?,?)""",
+                (
+                    req_key, room_id, batch.get('person_id'), eff_model, eff_base_url,
+                    p_tok, c_tok, tot_tok, cost_cny, cost_basis,
+                    is_mock, billing_kind, usage_source, day_str, month_str,
+                ),
+            )
+            if batch.get('batch_id'):
+                db.execute("UPDATE ai_incoming_batches SET batch_state='analyzed', updated_at=CURRENT_TIMESTAMP WHERE id=?", (batch['batch_id'],))
+        return _an_id, _draft_id
+
+    commit_out = _asw.commit_fenced_result(ai_fence, _commit_ai_draft_tx, require_verified=True)
+    if not commit_out.get('ok'):
+        return {
+            'ok': False,
+            'error_code': 'account_context_fenced_discarded',
+            'discarded': True,
+            'discard_reason': commit_out.get('reason'),
+            'error': f'提交草稿前账号上下文已变更或失效（{commit_out.get("reason")}），已丢弃结果且未写入数据库',
+            'api_called': (not req_is_mock),
+        }
+    an_id, draft_id = commit_out['result']
 
     return {
         'ok': True,
@@ -3784,11 +3871,12 @@ def export_desensitized_ai_diagnostics(db, key_status_override=None):
     """Strictly desensitized AI usage & risk diagnostics (ZERO message bodies, ZERO real names, ZERO API keys)."""
     install_phase4_r1_tables(db)
     cost = get_cost_summary(db)
-    a_cnt = db.execute("SELECT count(*) FROM ai_analysis_results").fetchone()[0]
-    d_cnt = db.execute("SELECT count(*) FROM ai_reply_drafts").fetchone()[0]
-    b_cnt = db.execute("SELECT count(*) FROM ai_incoming_batches").fetchone()[0]
-    by_st = dict(db.execute("SELECT validity_state, count(*) FROM ai_reply_drafts GROUP BY validity_state").fetchall())
-    by_err = dict(db.execute("SELECT coalesce(error_code,'none'), count(*) FROM ai_cost_usage WHERE status!='ok' GROUP BY error_code").fetchall())
+    tbls = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    a_cnt = db.execute("SELECT count(*) FROM ai_analysis_results").fetchone()[0] if 'ai_analysis_results' in tbls else 0
+    d_cnt = db.execute("SELECT count(*) FROM ai_reply_drafts").fetchone()[0] if 'ai_reply_drafts' in tbls else 0
+    b_cnt = db.execute("SELECT count(*) FROM ai_incoming_batches").fetchone()[0] if 'ai_incoming_batches' in tbls else 0
+    by_st = dict(db.execute("SELECT validity_state, count(*) FROM ai_reply_drafts GROUP BY validity_state").fetchall()) if 'ai_reply_drafts' in tbls else {}
+    by_err = dict(db.execute("SELECT coalesce(error_code,'none'), count(*) FROM ai_cost_usage WHERE status!='ok' GROUP BY error_code").fetchall()) if 'ai_cost_usage' in tbls else {}
     ucfg = CFG.load_unified_config(db=db, key_status_override=key_status_override)
     return {
         'ok': True,
@@ -3816,22 +3904,28 @@ def prepare_acceptance_sandbox(out_path):
     """Section IX (Build 4017): Build an isolated fictional 4-message quote sandbox SQLite DB
     for user-confirmed real-GPT draft acceptance WITHOUT touching or uploading any real work chats."""
     import sync as S
+    import uuid as _uuid
+    import account_storage as _astor
     p = Path(out_path).resolve()
     p.parent.mkdir(parents=True, exist_ok=True)
     if p.exists():
         p.unlink()
-    t = S.Timeline(p)
+    sb_auid = str(_uuid.uuid4())
+    sb_suid = str(_uuid.uuid4())
+    t = S.Timeline(p, account_id=sb_auid)
     try:
-        C.install(t.db)
+        _astor.stamp_db_ownership(t.db, sb_auid, sb_suid, platform='dingtalk', readonly_archive=False)
+        C.install(t.db, account_id=sb_auid)
         RI.install(t.db)
         install_phase4_r1_tables(t.db)
         with t.db:
             t.db.execute(
                 "INSERT INTO conversations(id,title,source_key,kind,kind_confidence,identity_status,platform,account_id) "
-                "VALUES (1,'报价验收沙盒客户','sandbox_quote_room_1','direct','confirmed','confirmed','dingtalk','default')"
+                "VALUES (1,'报价验收沙盒客户','sandbox_quote_room_1','direct','confirmed','confirmed','dingtalk',?)",
+                (sb_auid,),
             )
-            t.db.execute("INSERT OR IGNORE INTO people(id,name,identity_status,confidence,platform,account_id) VALUES (1,'我','confirmed',1.0,'dingtalk','default')")
-            t.db.execute("INSERT OR IGNORE INTO people(id,name,identity_status,confidence,platform,account_id) VALUES (2,'沙盒客户','confirmed',0.98,'dingtalk','default')")
+            t.db.execute("INSERT OR IGNORE INTO people(id,name,identity_status,confidence,platform,account_id) VALUES (1,'我','confirmed',1.0,'dingtalk',?)", (sb_auid,))
+            t.db.execute("INSERT OR IGNORE INTO people(id,name,identity_status,confidence,platform,account_id) VALUES (2,'沙盒客户','confirmed',0.98,'dingtalk',?)", (sb_auid,))
             t.db.execute("INSERT INTO identities(id,room,label,sender_type,stable_user_id,person) VALUES (11,1,'沙盒客户','human','sandbox_uid_2',2)")
             t.db.execute("INSERT INTO identities(id,room,label,sender_type,person) VALUES (12,1,'__self__','self',1)")
             t.db.execute("INSERT INTO identity_links(identity_id,person_id,level,link_source,confidence,evidence) VALUES (11,2,'A_stable_id','system',0.98,'{}')")
@@ -3855,7 +3949,7 @@ def prepare_acceptance_sandbox(out_path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--db', default=os.environ.get('XINJIAN_CONTACTS_DB') or str(config.db_path()))
+    ap.add_argument('--db', default=os.environ.get('XINJIAN_CONTACTS_DB') or None)
     sub = ap.add_subparsers(dest='cmd', required=True)
 
     p_st = sub.add_parser('room-state')
@@ -3957,13 +4051,24 @@ def main():
         return
 
     ro = args.cmd in ('get-prefs', 'cost-summary', 'ai-diagnostics', 'get-config')
-    dbp = Path(args.db).resolve()
-    con = sqlite3.connect(dbp.as_uri() + '?mode=ro', uri=True, timeout=5.0) if ro else sqlite3.connect(str(dbp), timeout=5.0)
-    if ro:
-        con.execute('pragma query_only=ON')
-    else:
-        con.execute('pragma foreign_keys=ON')
-        con.execute('pragma busy_timeout=5000')
+    dbp = Path(args.db or str(config.db_path())).resolve()
+    import config as _cfg
+    try:
+        con = _cfg.open_unified_db(
+            dbp,
+            readonly=ro,
+            timeout=5.0,
+            attach_context=(args.cmd == 'analyze'),
+            require_verified=(args.cmd == 'analyze'),
+        )
+    except Exception as e:
+        print(json.dumps({
+            'ok': False,
+            'error_code': type(e).__name__,
+            'error': scrub_secrets(str(e), extra_secret=stdin_key),
+        }, ensure_ascii=False))
+        sys.exit(1)
+    if not ro:
         install_phase4_r1_tables(con)
 
     def _parse_ids(s):
@@ -4020,7 +4125,11 @@ def main():
         elif args.cmd == 'ai-diagnostics':
             print(json.dumps(export_desensitized_ai_diagnostics(con, key_status_override=args.key_status), ensure_ascii=False, indent=2))
     except Exception as e:
-        print(json.dumps({'ok': False, 'error': scrub_secrets(str(e), extra_secret=stdin_key)}, ensure_ascii=False))
+        print(json.dumps({
+            'ok': False,
+            'error_code': type(e).__name__,
+            'error': scrub_secrets(str(e), extra_secret=stdin_key),
+        }, ensure_ascii=False))
         sys.exit(1)
     finally:
         con.close()

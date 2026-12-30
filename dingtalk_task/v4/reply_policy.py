@@ -162,7 +162,34 @@ def _storage_limits(db, limits):
     return limits
 
 
-def get_global_execution_policy(db, platform='dingtalk', account_id='default'):
+def _resolve_acct(db, account_id=None):
+    import account_guard as _ag
+    return _ag.resolve_db_account_id(db, account_id)
+
+
+def _registry_global_stop(db):
+    try:
+        import account_context as _actx
+        import account_registry as _areg
+        import account_storage as _astor
+        eff_root = None
+        if db is not None:
+            row = db.execute('PRAGMA database_list').fetchone()
+            if row and row[2]:
+                eff_root = _astor._infer_base_root_for_db(Path(row[2]))
+        if eff_root is None:
+            cur = _actx.current_context()
+            if cur is not None:
+                eff_root = cur.base_root
+        if eff_root is not None and _areg.registry_exists(eff_root):
+            return _areg.get_global_emergency_stop(base_root=eff_root)
+    except Exception:
+        pass
+    return {'active': False, 'reason': '', 'at': ''}
+
+
+def get_global_execution_policy(db, platform='dingtalk', account_id=None):
+    account_id = _resolve_acct(db, account_id)
     # Schema setup uses `with db`, which would commit a caller's send lock.
     if not db.in_transaction and not _is_ro(db):
         install_policy_table(db)
@@ -179,6 +206,10 @@ def get_global_execution_policy(db, platform='dingtalk', account_id='default'):
                 ver = int(row[1] or 1)
     except (sqlite3.Error, ValueError):
         pass
+    gstop = _registry_global_stop(db)
+    if gstop.get('active'):
+        out['emergency_stop_active'] = True
+        out['emergency_stop_reason'] = gstop.get('reason') or out.get('emergency_stop_reason') or '全局紧急停止生效中'
     # Hard safety locks
     out['rate_limits'].pop('room_10m_max', None)
     out['real_auto_send_enabled'] = False
@@ -188,7 +219,8 @@ def get_global_execution_policy(db, platform='dingtalk', account_id='default'):
     return out
 
 
-def save_global_execution_policy(db, patch, *, platform='dingtalk', account_id='default', actor='user', _locked=False):
+def save_global_execution_policy(db, patch, *, platform='dingtalk', account_id=None, actor='user', _locked=False):
+    account_id = _resolve_acct(db, account_id)
     from contextlib import nullcontext
     if not _locked:
         install_policy_table(db)
@@ -242,7 +274,8 @@ def save_global_execution_policy(db, patch, *, platform='dingtalk', account_id='
     return {'ok': True, 'policy': out}
 
 
-def set_account_execution_policy(db, patch, *, platform='dingtalk', account_id='default', actor='user'):
+def set_account_execution_policy(db, patch, *, platform='dingtalk', account_id=None, actor='user'):
+    account_id = _resolve_acct(db, account_id)
     install_policy_table(db)
     cur = get_account_execution_policy(db, platform=platform, account_id=account_id)
     merged = _deep_merge(cur, patch or {})
@@ -260,7 +293,8 @@ def set_account_execution_policy(db, patch, *, platform='dingtalk', account_id='
     return {'ok': True, 'policy': get_account_execution_policy(db, platform=platform, account_id=account_id)}
 
 
-def get_account_execution_policy(db, *, platform='dingtalk', account_id='default'):
+def get_account_execution_policy(db, *, platform='dingtalk', account_id=None):
+    account_id = _resolve_acct(db, account_id)
     base = {'enabled': True, 'allow_ai_analysis': True, 'allow_draft': True, 'allow_sim_auto_reply': True, 'real_auto_send_enabled': False}
     try:
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reply_execution_policies'").fetchone():
@@ -279,8 +313,9 @@ def get_account_execution_policy(db, *, platform='dingtalk', account_id='default
 def set_room_execution_policy(
     db, room_id, *, mode='inherit_global', room_kind='', paused_until=None,
     active_window=None, allow_cross_room_context=None, note='',
-    platform='dingtalk', account_id='default', actor='user', _locked=False,
+    platform='dingtalk', account_id=None, actor='user', _locked=False,
 ):
+    account_id = _resolve_acct(db, account_id)
     """Persist per-room policy strictly isolated by (platform, account_id, room_id).
     DM and Group permissions are stored independently and NEVER inherited across rooms!"""
     from contextlib import nullcontext
@@ -319,7 +354,8 @@ def set_room_execution_policy(
     return {'ok': True, 'room_id': rid, 'policy': get_room_execution_policy(db, rid, platform=platform, account_id=account_id)}
 
 
-def get_room_execution_policy(db, room_id, *, platform='dingtalk', account_id='default'):
+def get_room_execution_policy(db, room_id, *, platform='dingtalk', account_id=None):
+    account_id = _resolve_acct(db, account_id)
     rid = int(room_id)
     out = {'room_id': rid, 'mode': 'inherit_global', 'room_kind': '', 'paused_until': None, 'active_window': None, 'allow_cross_room_context': None, 'note': '', 'version_no': 0}
     try:
@@ -340,8 +376,9 @@ def get_room_execution_policy(db, room_id, *, platform='dingtalk', account_id='d
 
 def set_contact_execution_policy(
     db, person_id, *, role='普通联系人', allow_auto_reply=None, require_manual_review=None,
-    forbid_auto_reply=False, tone='', note='', platform='dingtalk', account_id='default', actor='user', _locked=False,
+    forbid_auto_reply=False, tone='', note='', platform='dingtalk', account_id=None, actor='user', _locked=False,
 ):
+    account_id = _resolve_acct(db, account_id)
     from contextlib import nullcontext
     if _locked and not db.in_transaction:raise ValueError('missing transaction')
     if not _locked:install_policy_table(db)
@@ -373,7 +410,8 @@ def set_contact_execution_policy(
     return {'ok': True, 'person_id': pid, 'policy': get_contact_execution_policy(db, pid, platform=platform, account_id=account_id)}
 
 
-def get_contact_execution_policy(db, person_id, *, platform='dingtalk', account_id='default'):
+def get_contact_execution_policy(db, person_id, *, platform='dingtalk', account_id=None):
+    account_id = _resolve_acct(db, account_id)
     if person_id is None:
         return {'person_id': None, 'role': '未确认联系人', 'allow_auto_reply': False, 'require_manual_review': True, 'forbid_auto_reply': True, 'tone': '人工处理', 'version_no': 0, 'explicit': False}
     pid = int(person_id)
@@ -415,8 +453,9 @@ def evaluate_authorization(
     db, *, room_id, person_id=None, room_kind='', risk_level='R1',
     eligibility_status='LIVE_CONFIRMED', is_bot=False, is_system=False,
     decision=None, check_decision_policy=True,
-    platform='dingtalk', account_id='default', now_ts=None,
+    platform='dingtalk', account_id=None, now_ts=None,
 ):
+    account_id = _resolve_acct(db, account_id)
     """P0-06 & P0-02 (Build 4029): Unified Authoritative Strictest-Wins Permission Resolver.
 
     Exposes ALL 8 canonical permissions:
@@ -526,7 +565,7 @@ def evaluate_authorization(
         if not de_pol.get('enable_draft_suggestion', True):
             return _res(ai=True, cloud=False, draft=False, cand=False, sim_auto=False, manual=True, blocked=True, layer='decision_policy', why='全局或决策策略已关闭草稿建议（enable_draft_suggestion=False），禁止生成草稿与自动执行')
 
-    if platform=='dingtalk' and account_id=='default' and eff_rk=='direct':
+    if platform=='dingtalk' and eff_rk=='direct':
         import personal_rules as dm
         rule=dm.get(db,room_id)
         if rule and rule['mode'] in ('listen','off'):
@@ -631,7 +670,8 @@ def resolve_unified_permissions(db, **kwargs):
     return evaluate_authorization(db, **kwargs)
 
 
-def resolve_context_policy(db, *, room_id, room_kind='', platform='dingtalk', account_id='default'):
+def resolve_context_policy(db, *, room_id, room_kind='', platform='dingtalk', account_id=None):
+    account_id = _resolve_acct(db, account_id)
     """P0-06 (Build 4027): Resolve effective context scope (mode & depth) and strictest-wins
     cross-room permission combining global policy, room policy, and group isolation."""
     gpol = get_global_execution_policy(db, platform=platform, account_id=account_id)
@@ -684,8 +724,9 @@ def resolve_context_policy(db, *, room_id, room_kind='', platform='dingtalk', ac
 def evaluate_action_permission(
     db, *, room_id, action='ai_analysis', person_id=None, room_kind='',
     risk_level='R1', eligibility_status='LIVE_CONFIRMED',
-    is_bot=False, is_system=False, platform='dingtalk', account_id='default', now_ts=None,
+    is_bot=False, is_system=False, platform='dingtalk', account_id=None, now_ts=None,
 ):
+    account_id = _resolve_acct(db, account_id)
     """P0-03 (Build 4027): Single unified permission check shared across AI analysis,
     draft generation, decision gate, and reply execution.
     `action` in {'ai_analysis', 'draft', 'sim_execute'}."""
@@ -721,7 +762,8 @@ def evaluate_action_permission(
     }
 
 
-def list_all_policies(db, *, platform='dingtalk', account_id='default'):
+def list_all_policies(db, *, platform='dingtalk', account_id=None):
+    account_id = _resolve_acct(db, account_id)
     if not _is_ro(db):
         install_policy_table(db)
     gpol = get_global_execution_policy(db, platform=platform, account_id=account_id)
@@ -745,7 +787,7 @@ def list_all_policies(db, *, platform='dingtalk', account_id='default'):
             """SELECT p.id, coalesce(cp.remark_name, p.display_name, p.name, '未命名'),
                       coalesce(cp.organization, p.organization, ''), coalesce(cp.relation_type, '普通联系人')
                FROM people p LEFT JOIN contact_profiles cp ON cp.person_id=p.id
-               WHERE coalesce(p.platform,'dingtalk')=? AND coalesce(p.account_id,'default')=? AND p.id != 1
+               WHERE coalesce(p.platform,'dingtalk')=? AND coalesce(p.account_id,'')=? AND p.id != 1
                ORDER BY p.id ASC""",
             (platform, account_id),
         ).fetchall():

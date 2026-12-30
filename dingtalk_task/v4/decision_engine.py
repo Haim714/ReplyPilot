@@ -38,7 +38,12 @@ import memory_engine as ME
 
 DECISION_SCHEMA_VERSION = '4.4.0'
 DEFAULT_PLATFORM = 'dingtalk'
-DEFAULT_ACCOUNT = 'default'
+DEFAULT_ACCOUNT = None
+
+
+def _de_acct(db, explicit=None):
+    import account_guard as _ag
+    return _ag.resolve_db_account_id(db, explicit, allow_legacy_default=False)
 
 # Hard safety constant: Phase 4 NEVER enables real auto-sending!
 REAL_AUTO_SEND_ENABLED = False
@@ -236,7 +241,7 @@ QUOTE_PRICE_RE = re.compile(
     r'|按\s*\d+(?:\.\d+)?(?:万|千|元|块)?\s*(?:算|成交|来)|\d+(?:\.\d+)?(?:万|千|元|块)?\s*成交'
     r'|最低(?:能给|可给)?(?:什么|多少)?价|内部价|同行价|特价|实惠价|友情价|老客户价|出厂价|一口价|打包价|全包价|统包价|现金价|老价格|上次(?:的)?价|这个价(?:格)?|什么价格|怎么收费|收多少钱|佣金|回扣|差价)'
 )
-DEADLINE_COMMIT_RE = re.compile(r'(?:(?:今天|明天|后天|本周|下周|周[一二三四五六日天]|\d+月\d+日|\d+号|\d+点)(?:上午|下午|晚上)?(?:前|之前|必须|务必)?能?(?:给|给我|交付|发货|上线|完成|签完)|确定交付时间|保证.{0,8}完成)')
+DEADLINE_COMMIT_RE = re.compile(r'(?:(?:必须|务必)(?:在)?(?:今天|明天|后天|本周|下周|周[一二三四五六日天]|\d+月\d+日|\d+号|\d+点)?(?:上午|下午|晚上)?(?:前|之前)?(?:交付|发货|上线|完成|签完)|确定交付时间|保证.{0,8}(?:完成|交付|发货))')
 HR_INTERNAL_RE = re.compile(r'(?:工资|薪资|薪酬|绩效|离职|辞职|裁员|人事|调岗|年终奖|晋升|开除|处罚)')
 CONFIDENTIAL_DATA_RE = re.compile(
     r'(?:(?:全量|全部|所有|老|其他|别的|咱们|公司)?客户.{0,6}(?:名单|资料|信息|电话|手机号|微信|联系方式|通讯录|明细|档案|清单|表|报价|价格|合同)'
@@ -535,6 +540,7 @@ def _deep_merge(base, patch):
 # ── P0-10 & P0-11: 3-Tier Reply Policies & Work-Hours Engine ──
 
 def get_global_policy(db, platform=DEFAULT_PLATFORM, account_id=DEFAULT_ACCOUNT):
+    account_id = _de_acct(db, account_id)
     install_decision_tables(db)
     eff = json.loads(json.dumps(DEFAULT_GLOBAL_POLICY))
     pver = 'pol-default'
@@ -556,6 +562,7 @@ def get_global_policy(db, platform=DEFAULT_PLATFORM, account_id=DEFAULT_ACCOUNT)
 
 
 def save_global_policy(db, patch, platform=DEFAULT_PLATFORM, account_id=DEFAULT_ACCOUNT):
+    account_id = _de_acct(db, account_id)
     install_decision_tables(db)
     cur = get_global_policy(db, platform=platform, account_id=account_id)
     cur.pop('policy_version', None)
@@ -580,6 +587,7 @@ def save_global_policy(db, patch, platform=DEFAULT_PLATFORM, account_id=DEFAULT_
 
 
 def save_person_or_category_policy(db, scope_type, scope_key, patch, platform=DEFAULT_PLATFORM, account_id=DEFAULT_ACCOUNT):
+    account_id = _de_acct(db, account_id)
     install_decision_tables(db)
     st = 'person' if scope_type == 'person' else 'category'
     sk = str(scope_key)
@@ -616,6 +624,7 @@ def save_person_or_category_policy(db, scope_type, scope_key, patch, platform=DE
 
 
 def save_room_policy(db, room_id, patch, platform=DEFAULT_PLATFORM, account_id=DEFAULT_ACCOUNT):
+    account_id = _de_acct(db, account_id)
     install_decision_tables(db)
     rid = int(room_id)
     cur = {}
@@ -646,6 +655,7 @@ def save_room_policy(db, room_id, patch, platform=DEFAULT_PLATFORM, account_id=D
 def resolve_effective_policy(db, room_id=None, person_id=None, category=None, room_kind='unknown', platform=DEFAULT_PLATFORM, account_id=DEFAULT_ACCOUNT):
     """P0-11: Strict 3-tier policy resolution: Global -> Category -> Person/Room.
     (System Mandatory Risk Guard & Active Manual Takeover are evaluated ABOVE this layer!)"""
+    account_id = _de_acct(db, account_id)
     install_decision_tables(db)
     gpol = get_global_policy(db, platform=platform, account_id=account_id)
     eff = dict(gpol)
@@ -737,7 +747,7 @@ def resolve_effective_policy(db, room_id=None, person_id=None, category=None, ro
         eff['auto_reply_candidate_allowed'] = False
         hard_prohibitions.append(f'room:{room_id}:enable_draft_suggestion=False')
 
-    if room_id is not None and platform=='dingtalk' and account_id=='default':
+    if room_id is not None and platform=='dingtalk' and account_id==_de_acct(db):
         import personal_rules as dm
         import group_rules as _gr_pol
         rule=dm.get(db,room_id)
@@ -4104,8 +4114,12 @@ def evaluate_ai_execution_gate(
             gate_action = 'block'
             error_code = 'decision_draft_disallowed_by_policy'
             reason_zh = f"当前策略禁止生成草稿（{dec.get('explanation_zh') or d_st}），已阻止草稿生成与云端请求。"
-    # 6) R3 / R2 -> Mandatory Manual Review (draft allowed only with review_required & allow_auto_send=False)
-    if not blocked and (r_lvl in ('R2', 'R3') or req_manual):
+    # 6) R3 or unapproved R2 -> Mandatory Manual Review (draft allowed only with review_required & allow_auto_send=False).
+    #    4076: Preserve authorized daily/discussion R2 explicitly approved by decide_for_room
+    #    (`auto_reply_candidate=True` & `req_manual=False`) so casual chats / relative dates /
+    #    quoted replies auto-reply smoothly instead of forcing unnecessary manual review!
+    _approved_r2_auto = bool(r_lvl == 'R2' and not req_manual and dec.get('auto_reply_candidate'))
+    if not blocked and not _approved_r2_auto and (r_lvl in ('R2', 'R3') or req_manual):
         gate_action = 'review_required'
         req_manual = True
         reason_zh = '；'.join(x.get('reason_zh', '') for x in risks[:3]) or dec.get('explanation_zh') or f'风险等级 {r_lvl}，必须人工审核'
@@ -4752,7 +4766,7 @@ def replay_historical_decisions_isolated(db, limit=500):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--db', default=os.environ.get('XINJIAN_CONTACTS_DB') or str(config.db_path()))
+    ap.add_argument('--db', default=os.environ.get('XINJIAN_CONTACTS_DB') or None)
     sub = ap.add_subparsers(dest='cmd', required=True)
 
     p_inb = sub.add_parser('inbox')
@@ -4808,18 +4822,15 @@ def main():
     p_bg.add_argument('--batch-size', type=int, default=20)
 
     args = ap.parse_args()
-    dbp = Path(args.db).resolve()
+    dbp = Path(args.db or str(config.db_path())).resolve()
     if not dbp.exists():
         print(json.dumps({'ok': False, 'error_code': 'db_missing', 'error': '数据库不存在，已安全暂停且不创建空库'}, ensure_ascii=False))
         sys.exit(2)
 
     ro = args.cmd in ('inbox', 'room-decision', 'get-policy', 'shadow-report', 'replay-history')
-    con = sqlite3.connect(dbp.as_uri() + '?mode=ro', uri=True, timeout=5.0) if ro else sqlite3.connect(str(dbp), timeout=5.0)
-    if ro:
-        con.execute('pragma query_only=ON')
-    else:
-        con.execute('pragma foreign_keys=ON')
-        con.execute('pragma busy_timeout=5000')
+    import config as _cfg
+    con = _cfg.open_unified_db(dbp, readonly=ro, timeout=5.0)
+    if not ro:
         install_decision_tables(con)
 
     try:

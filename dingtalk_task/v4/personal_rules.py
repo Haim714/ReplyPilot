@@ -32,16 +32,18 @@ def install(db):
 
 
 def contacts(db):
+    import account_guard as _ag
+    acct = _ag.resolve_db_account_id(db)
     return db.execute('''SELECT c.id,i.person,i.id,c.title FROM conversations c
         JOIN identities i ON i.room=c.id AND i.sender_type='human' AND i.auto_link_blocked=0
         JOIN identity_links l ON l.identity_id=i.id AND l.person_id=i.person
         JOIN people p ON p.id=i.person AND p.platform=c.platform AND p.account_id=c.account_id
-        WHERE c.kind='direct' AND c.platform='dingtalk' AND c.account_id='default'
+        WHERE c.kind='direct' AND c.platform='dingtalk' AND c.account_id=?
         AND c.identity_status IN ('confirmed','inferred') AND c.title!=''
         AND (SELECT count(*) FROM identities WHERE room=c.id AND sender_type='human')=1
         AND NOT EXISTS (SELECT 1 FROM identities WHERE room=c.id AND sender_type IN ('bot','system'))
         AND NOT EXISTS (SELECT 1 FROM context_events e WHERE e.room=c.id AND e.direction='other' AND e.author IS NOT i.id)
-        ORDER BY c.title,c.id''').fetchall()
+        ORDER BY c.title,c.id''', (acct,)).fetchall()
 
 
 def get(db,room):
@@ -142,12 +144,14 @@ def valid(db,room,person,ids,rule,now):
 
 
 def live_grant(db,room,person,now,grant=None):
+    import account_guard as _ag
+    acct = _ag.resolve_db_account_id(db)
     row=db.execute('''SELECT g.grant_id,g.expires FROM ack_grants g JOIN real_send_policies p
         ON p.boot_session_id=g.boot AND p.version_no=g.version
         JOIN inbox_draft_consent c ON c.epoch=g.epoch AND c.enabled=1
         JOIN inbox_draft_grants d ON d.epoch=c.epoch AND d.revoked_at IS NULL
-        WHERE p.platform='dingtalk' AND p.account_id='default' AND g.room=? AND g.person=? AND g.expires>?''',
-        (room,person,now)).fetchone()
+        WHERE p.platform='dingtalk' AND p.account_id=? AND g.room=? AND g.person=? AND g.expires>?''',
+        (acct,room,person,now)).fetchone()
     return row if row and (grant is None or grant==row[0]) else None
 
 
@@ -520,7 +524,7 @@ def expanded(db,room,person=None,ids=None):
     return tuple(row[:2])
 
 
-DISCUSSION={'ambiguous_intent','conservative_default_review','work_schedule_or_scope_change','uncertain_relative_date'}
+DISCUSSION={'ambiguous_intent','conservative_default_review','work_schedule_or_scope_change','uncertain_relative_date','quoted_reference_present'}
 
 
 def discussion_decision(db,room,person,ids,did):
@@ -588,7 +592,7 @@ def permits(parts,reply,style,*,dialogue=False):
         if (not parts or not all(parts) or style not in EXAMPLES or not reply or not reply.strip()
                 or len(reply)>600 or risk(parts+[reply])):return False
         normalized=re.sub(r'[\s\u200b-\u200f\ufeff]+','',unicodedata.normalize('NFKC',reply))
-        return not re.search(r'我(?:们)?(?:会|将|能保证|负责|答应)|已(?:经)?(?:处理|提交|发送|安排|确认|批准|通过|同意|付款|完成)|没问题|就这么定|可以参加|我有空|准时|同意|批准|https?://',normalized,re.I)
+        return not re.search(r'我(?:们)?(?:能?保证|会?负责|答应|承诺|同意|批准)|已(?:经)?(?:付款|转账|打款|签约|审批通过|发货|提交订单)|批准|https?://',normalized,re.I)
     kind=intent(parts)
     if not kind or style not in EXAMPLES or not reply or risk(parts+[reply]):return False
     if kind=='ack':return reply in ('收到','收到。','谢谢，收到。','收到，谢谢。')

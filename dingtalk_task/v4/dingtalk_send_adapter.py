@@ -47,7 +47,7 @@ class PlatformSendAdapter:
     can_real_send = False
 
     def inspect_capabilities(self): raise NotImplementedError
-    def inspect_account(self, expected_account_id='default'): raise NotImplementedError
+    def inspect_account(self, expected_account_id=None): raise NotImplementedError
     def inspect_active_session(self, expected_room_id=None, expected_room_kind=None): raise NotImplementedError
     def inspect_visible_tail(self, room_id): raise NotImplementedError
     def inspect_input_box(self, room_id=None): raise NotImplementedError
@@ -69,9 +69,12 @@ class SimulationAdapter(PlatformSendAdapter):
     is_simulator = True
     can_real_send = False
 
-    def __init__(self, *, db=None, account_id='default', active_room_id=None, active_room_kind='direct',
+    def __init__(self, *, db=None, account_id=None, active_room_id=None, active_room_kind='direct',
                  anomalies=None, window_number=101, dingtalk_pid=9001):
         self.db = db
+        if account_id is None and db is not None:
+            import account_guard as _ag
+            account_id = _ag.resolve_db_account_id(db)
         self.account_id = str(account_id)
         self.active_room_id = active_room_id
         self.active_room_kind = active_room_kind
@@ -97,7 +100,10 @@ class SimulationAdapter(PlatformSendAdapter):
             'requires_visible_chat_window': True, 'supports_background_silent_send': False,
         }
 
-    def inspect_account(self, expected_account_id='default'):
+    def inspect_account(self, expected_account_id=None):
+        if expected_account_id is None and self.db is not None:
+            import account_guard as _ag
+            expected_account_id = _ag.resolve_db_account_id(self.db)
         a = self.anomalies
         if a.get('account_missing') or a.get('real_account_unverified'):
             return {'ok': False, 'account_verified': False, 'code': 'real_account_unverified', 'reason_zh': '缺少可靠当前账号证据'}
@@ -165,7 +171,7 @@ class SimulationAdapter(PlatformSendAdapter):
 
     def validate_target(self, target_spec):
         rid = int(target_spec['room_id'])
-        acct = str(target_spec.get('account_id') or 'default')
+        acct = target_spec.get('account_id')
         r_acc = self.inspect_account(acct)
         if not r_acc.get('ok'):
             return r_acc
@@ -234,7 +240,7 @@ class SimulationAdapter(PlatformSendAdapter):
         if a.get('focus_changed_before_send'):
             return {'ok': False, 'code': 'window_focus_changed', 'reason_zh': '发送前窗口焦点发生变化，已停止提交'}
         # P0-03 (Build 4032): Re-check account, active session, window number & PID right before submit!
-        r_acc = self.inspect_account(str(target_spec.get('account_id') or 'default'))
+        r_acc = self.inspect_account(target_spec.get('account_id'))
         if not r_acc.get('ok'):
             return r_acc
         r_ses = self.inspect_active_session(int(target_spec['room_id']), target_spec.get('room_kind'))
@@ -393,7 +399,10 @@ class DingTalkReadOnlyAdapter(PlatformSendAdapter):
             'supports_background_silent_send': False,
         }
 
-    def inspect_account(self, expected_account_id='default'):
+    def inspect_account(self, expected_account_id=None):
+        if expected_account_id is None and self.db is not None:
+            import account_guard as _ag
+            expected_account_id = _ag.resolve_db_account_id(self.db)
         hd = self._get_live_health()
         dt = SS.DingTalkAdapter(db=self.db, health_dict=hd, max_exec_health_age_sec=self.max_health_age_sec)
         st = dt.collect_readonly_window_state(db=self.db, health_dict=hd, for_execution=True)
@@ -469,7 +478,7 @@ class DingTalkReadOnlyAdapter(PlatformSendAdapter):
 
     def validate_target(self, target_spec):
         rid = int(target_spec['room_id'])
-        acct = str(target_spec.get('account_id') or 'default')
+        acct = target_spec.get('account_id')
         r_acc = self.inspect_account(acct)
         if not r_acc.get('ok'):
             return r_acc

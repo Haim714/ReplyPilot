@@ -50,14 +50,22 @@ def record(code, title, passed, detail=''):
     print(f"[{tag}] {code}: {title}" + (f" | {detail}" if detail else ''))
 
 
-def _make_db(td, name='p5r3.sqlite3', *, empty_room3=True):
+def _make_db(td, name='p5r3.sqlite3', *, empty_room3=True, account_uuid=None, storage_uuid=None):
+    import test_account_fixture as taf
     p = Path(td) / name
-    tl = S.Timeline(str(p))
+    if p.exists():
+        p.unlink()
+    for suf in ('-wal', '-shm'):
+        sp = Path(str(p) + suf)
+        if sp.exists():
+            sp.unlink()
+    tl = S.Timeline(str(p), account_id=(account_uuid or taf.TEST_ACCOUNT_UUID))
     db = tl.db
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA busy_timeout=10000")
     db.execute("PRAGMA foreign_keys=ON")
-    CT.install(db)
+    acct = taf.stamp_test_db(db, account_uuid=account_uuid, storage_uuid=storage_uuid)
+    CT.install(db, account_id=acct)
     RI.install(db)
     AI.install_ai_tables(db)
     AA.install_phase4_r1_tables(db)
@@ -70,11 +78,11 @@ def _make_db(td, name='p5r3.sqlite3', *, empty_room3=True):
     if db.in_transaction:
         db.commit()
     with db:
-        db.execute("INSERT INTO conversations(id, title, source_key, platform, account_id, kind, identity_status) VALUES(1, '测试私聊甲', 'dm_1', 'dingtalk', 'default', 'direct', 'confirmed')")
-        db.execute("INSERT INTO conversations(id, title, source_key, platform, account_id, kind, identity_status) VALUES(2, '测试私聊乙', 'dm_2', 'dingtalk', 'default', 'direct', 'confirmed')")
+        db.execute("INSERT INTO conversations(id, title, source_key, platform, account_id, kind, identity_status) VALUES(1, '测试私聊甲', 'dm_1', 'dingtalk', ?, 'direct', 'confirmed')", (acct,))
+        db.execute("INSERT INTO conversations(id, title, source_key, platform, account_id, kind, identity_status) VALUES(2, '测试私聊乙', 'dm_2', 'dingtalk', ?, 'direct', 'confirmed')", (acct,))
         if empty_room3:
-            db.execute("INSERT INTO conversations(id, title, source_key, platform, account_id, kind, identity_status) VALUES(3, '全新空会话丙', 'dm_3', 'dingtalk', 'default', 'direct', 'confirmed')")
-        db.execute("INSERT OR REPLACE INTO people(id, name, display_name, identity_status) VALUES(1, '我', '我', 'confirmed'), (2, '王明', '王明', 'confirmed'), (3, '李华', '李华', 'confirmed')")
+            db.execute("INSERT INTO conversations(id, title, source_key, platform, account_id, kind, identity_status) VALUES(3, '全新空会话丙', 'dm_3', 'dingtalk', ?, 'direct', 'confirmed')", (acct,))
+        db.execute("INSERT OR REPLACE INTO people(id, name, display_name, identity_status, account_id) VALUES(1, '我', '我', 'confirmed', ?), (2, '王明', '王明', 'confirmed', ?), (3, '李华', '李华', 'confirmed', ?)", (acct, acct, acct))
         db.execute("INSERT INTO identities(id, room, label, sender_type, person) VALUES(10, 1, '我', 'self', 1), (11, 1, '王明', 'human', 2), (12, 1, '未归属发言人', 'human', NULL), (20, 2, '我', 'self', 1), (21, 2, '李华', 'human', 3)")
         db.execute("INSERT INTO identity_links(identity_id, person_id, level, link_source, confidence, evidence) VALUES(10, 1, 'A_manual', 'system', 1.0, '{}'), (11, 2, 'A_manual', 'manual', 1.0, '{}'), (20, 1, 'A_manual', 'system', 1.0, '{}'), (21, 3, 'A_manual', 'manual', 1.0, '{}')")
         # Room 1 events: 1 (other 王明), 2 (self), 3 (other 王明), 4 (other 未归属)
@@ -84,7 +92,8 @@ def _make_db(td, name='p5r3.sqlite3', *, empty_room3=True):
         db.execute("INSERT INTO events(id, room, author, direction, body, position, message_key, sent_at, source, captured_at) VALUES(5, 1, 12, 'other', '未知联系人发言', 4, 'mk_r1_5', '2026-12-23T09:11:00', 'passive', '2026-12-23 09:11:00')")
         # Room 2 event: 10 (other 李华)
         db.execute("INSERT INTO events(id, room, author, direction, body, position, message_key, sent_at, source, captured_at) VALUES(10, 2, 21, 'other', '另一个会话的来信', 1, 'mk_r2_10', '2026-12-23T09:12:00', 'passive', '2026-12-23 09:12:00')")
-    BGS.confirm_account_binding(db, account_id='default', self_label='陈经理', dingtalk_pid=54190, source='user_confirmed_binding')
+    taf.stamp_test_db(db, acct)
+    BGS.confirm_account_binding(db, account_id=acct, self_label='陈经理', dingtalk_pid=54190, source='user_confirmed_binding')
     RSE.save_real_send_policy(db, {
         'real_manual_send_enabled': True,
         'real_send_authorized_rooms': [1, 2, 3],
@@ -94,7 +103,8 @@ def _make_db(td, name='p5r3.sqlite3', *, empty_room3=True):
 
 
 def _sim(room_id=1, window_number=111, dingtalk_pid=54190, anomalies=None):
-    ad = DSA.SimulationAdapter(anomalies=dict(anomalies or {}))
+    import test_account_fixture as _taf
+    ad = DSA.SimulationAdapter(anomalies=dict(anomalies or {}), account_id=_taf.TEST_ACCOUNT_UUID)
     ad.active_room_id = room_id
     ad.window_number = window_number
     ad.dingtalk_pid = dingtalk_pid

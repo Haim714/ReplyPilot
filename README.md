@@ -24,7 +24,8 @@ cd ReplyPilot
 
 - `dingtalk_task/v4/`：原生工作台、消息同步、联系人和回复逻辑。`dingtalk_task/contacts.m` 是部分采集程序的依赖。
 - `packaging/`：工作台与监听服务的配置模板。自建监听服务时，在本机副本中填入 `__V4_DIRECTORY__` 和 `__PYTHON_EXECUTABLE__` 的实际绝对路径，不要提交填好的副本。
-- `XINJIAN_DB_ROOT`：数据库目录，默认位于 `~/Library/Application Support/ReplyPilot/History`。自定义时使用绝对路径。`XINJIAN_PROFILE` 用于区分账号档案。
+- `XINJIAN_DATA_ROOT`：4.1（4085）账号注册库和独立账号数据的根目录，默认为 `~/Library/Application Support/ReplyPilot`。请事先创建目录；自定义时使用绝对路径，工作台与监听器必须一致。
+- `XINJIAN_DB_ROOT`：旧版历史库目录，默认为 `~/Library/Application Support/ReplyPilot/History`。`XINJIAN_PROFILE` 选择旧版档案，不代替多账号身份核验。
 - `XINJIAN_V4_DIR`：原生工作台查找脚本的目录。`REPLYPILOT_PYTHON` 指定本机解释器，`REPLYPILOT_APP` 指定部署工具使用的应用路径。
 
 实机使用前应单独配置并核对本机权限、存储目录、模型服务和联系人授权。登录服务不一定继承终端环境。不要批量执行项目脚本：部分历史验收或部署工具会访问正式数据库、操作聊天窗口或重启服务。
